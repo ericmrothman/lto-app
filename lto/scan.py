@@ -23,7 +23,10 @@ def _scan(conn, box, notes, eject, force, log):
     tmpdir = common.ensure_index_dir() / ".tmp"
     tmpdir.mkdir(exist_ok=True)
     meta = {"started_at": now_iso(), "lto_read": {}, "warnings": [], "decisions": {}}
-    warn = lambda m: (meta["warnings"].append(m), log(f"  WARNING: {m}"))
+
+    def warn(m):
+        meta["warnings"].append(m)
+        log(f"  WARNING: {m}")
 
     st = lto("status")
     meta["lto_read"]["status"] = st
@@ -156,8 +159,9 @@ def _scan_loaded(conn, meta, warn, log, box, notes, force, tmpdir):
         conn.execute("COMMIT")
         summary["label"] = mam_label
         return summary
-    return scan_ltfs(conn, meta, warn, log, force, tmpdir, serial, base, fields, summary, a0, a1,
-                     single_partition, mam_label)
+    return scan_ltfs(conn, meta=meta, warn=warn, log=log, force=force, tmpdir=tmpdir, serial=serial, base=base,
+                     fields=fields, summary=summary, a0=a0, a1=a1, single_partition=single_partition,
+                     mam_label=mam_label)
 
 
 def wait_for_removal():

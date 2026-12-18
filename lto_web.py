@@ -6,18 +6,14 @@ catalogs (POST /api/catalog/switch or /new) writes settings.json and re-executes
 process with --db, so nothing tied to the old catalog survives. With no catalog yet it
 serves a welcome page that creates or opens one.
 
-One DriveWorker thread owns every drive operation and
-holds the drive lock while it works, so this server and the CLI
-(lto_catalog.py scan/watch) never touch the drive at the same time. The drive
-is checked at startup, on request and after each command. While a browser is
-connected (at least one SSE client) and the worker is idle, it also polls
-politely: every ~3.5 s (15 s while the drive is missing or held elsewhere) it
-runs `lto_read probe` (one TEST UNIT READY plus, if ready, one MAM read of the
-serial) under a non-waiting drive lock, and publishes only real changes. A deep scan (BRU) holds the drive for hours; nothing else touches
-the drive until it finishes or is stopped (POST /api/drive/stop). A restore
-(POST /api/drive/restore) is a drive job like a scan, stopped the same way.
-Removing a tape from the catalog (DELETE /api/tapes/<serial>) takes the drive lock
-too, so it never runs under a scan, deep scan or restore that is writing the catalog.
+One DriveWorker thread owns every drive operation and holds the drive lock while it works, so this
+server and the CLI (lto_catalog.py scan/watch) never touch the drive at the same time. While a browser
+is connected (an SSE client) and the worker is idle, it polls every ~3.5 s (15 s while the drive is
+missing or held elsewhere) with `lto_read probe` (TEST UNIT READY; when ready, also the MAM serial,
+capacity and write protection) under a non-waiting drive lock, and publishes only real changes.
+A scan, deep scan, restore or tape removal (DELETE /api/tapes/<serial>) holds the drive lock for its
+whole run, so nothing else touches the drive or writes the catalog under it; POST /api/drive/stop ends
+a running job.
 """
 import argparse
 import collections
@@ -129,11 +125,9 @@ class Catalog:
 
     @contextlib.contextmanager
     def reader(self):
-        """A read-only connection for one request, from a small pool. Each request runs on its own thread
-        (ThreadingHTTPServer), so a thread-local connection would never be reused. LIFO keeps the warmest
-        page cache in use. No invalidation is needed: a catalog switch re-executes the whole process.
-        An idle pooled connection holds no WAL snapshot (autocommit, cursors finished), so it never holds
-        back a writer or a checkpoint."""
+        """A read-only connection from a small LIFO pool (warmest page cache first): every request gets its own
+        thread, so thread-locals would never be reused. A catalog switch re-executes the process, so the pool
+        needs no invalidation; an idle connection holds no WAL snapshot, so it never blocks a checkpoint."""
         if not self.open:
             raise ValueError("Open or create a catalog first")
         try:
@@ -270,7 +264,7 @@ class DriveWorker(threading.Thread):
         self._restore_pub = 0.0          # when restore progress was last published
         self.last_restore = None
         self._rev = 0                    # snapshot number: SSE clients drop a snapshot older than one applied
-        self.job = {}                    # after-job settings of the running job: eject, chime, deep_scan, verify
+        self.job = {}                    # after-job settings of the running job: eject, chime, deep_scan
         self.conn = None
         self.exporting = False           # an export copy is being written (blocks switch and shutdown)
         self.closing = False             # shutting down or restarting: accept no new job
@@ -335,7 +329,7 @@ class DriveWorker(threading.Thread):
                            else "A deep scan is running; stop it first" if self.activity == "deepscanning"
                            else "A restore is running; stop it first" if self.activity == "restoring"
                            else f"The drive is busy ({self.activity})")
-            self.job = {k: kw[k] for k in ("eject", "chime", "deep_scan", "verify") if k in kw}
+            self.job = {k: kw[k] for k in ("eject", "chime", "deep_scan") if k in kw}
             self.activity = {"check_status": "checking", "scan": "scanning", "eject": "ejecting",
                              "start_conveyor": "conveyor", "restore": "restoring"}[cmd]
         self.broker.publish("state", self.snapshot())
@@ -720,9 +714,9 @@ class DriveWorker(threading.Thread):
         self._do_check_status()
 
     def _throttled_progress(self, job, d, mark_ready):
-        """Progress from a job (job: "restore", the attribute holding its live progress): every file calls this; publish
-        at most twice a second, or at once on a phase change. The job's "stopping" flag belongs to stop(), so an
-        event never clears it. mark_ready: the event carries a serial the job has just read off the cartridge."""
+        """Publish job progress (job names the attribute holding it) at most twice a second, or at once on a phase
+        change. Never clears the job's "stopping" flag, which belongs to stop(). mark_ready: the event carries a
+        serial just read off the cartridge."""
         if mark_ready:
             self._mark_ready(d.get("serial"))
         now = time.monotonic()

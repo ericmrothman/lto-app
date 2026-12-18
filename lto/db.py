@@ -69,8 +69,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(path, content='files', c
 CREATE INDEX IF NOT EXISTS files_size ON files(size_bytes) WHERE is_dir = 0;
 """
 
-# v2: recursive folder totals, so browsing never has to sum a subtree at read time.
-# path is the folder's own path ('/' is the tape root); counts are recursive.
+# v2: recursive totals per folder path ('/' is the tape root), so browsing never sums a subtree.
 SCHEMA_V2 = """
 CREATE TABLE IF NOT EXISTS dir_stats (
     tape_serial TEXT NOT NULL REFERENCES tapes(tape_serial) ON DELETE CASCADE,
@@ -82,17 +81,14 @@ CREATE TABLE IF NOT EXISTS dir_stats (
 ) WITHOUT ROWID;
 """
 
-# v3: folder lookups lead with parent_dir so one folder can be merged across every tape.
-# (tape_serial-only lookups are still covered by the UNIQUE (tape_serial, fileuid) index.)
+# v3: folder lookups lead with parent_dir, so one folder merges across every tape.
 SCHEMA_V3 = """
 DROP INDEX IF EXISTS files_parent;
 CREATE INDEX IF NOT EXISTS files_dir ON files(parent_dir, tape_serial);
 CREATE INDEX IF NOT EXISTS dir_stats_path ON dir_stats(path);
 """
 
-# v4: the user's own name for a tape, kept apart from what the tape says, plus a manual shelf order.
-# Scans write tapes.barcode / tapes.label; only the UI writes user_barcode / user_label / sort_order.
-# Every read goes through tapes_v, where barcode and label are the effective (user-or-tape) values.
+# v4: user_barcode / user_label / sort_order belong to the UI (scans never write them); read through tapes_v.
 SCHEMA_V4_COLS = (("user_barcode", "TEXT"), ("user_label", "TEXT"), ("sort_order", "INTEGER"))
 TAPES_VIEW = """
 DROP VIEW IF EXISTS tapes_v;
@@ -109,19 +105,11 @@ CREATE VIEW tapes_v AS SELECT
 FROM tapes;
 """
 
-# v5: mirror tapes. A tape whose files are identical to another tape's (an A/B copy) keeps its own
-# tape row (MAM, health, saved index) but no files rows: mirror_of names the primary that holds them.
-# No ON DELETE action: the foreign key refuses to delete a primary that still has mirrors
-# (delete_tape promotes one first).
+# v5: a mirror keeps its tape row but no files rows; no ON DELETE, so delete_tape promotes a mirror first.
 SCHEMA_V5_COLS = (("content_hash", "TEXT"), ("mirror_of", "TEXT REFERENCES tapes(tape_serial)"))
 
-# v7: purely physical. files_fts indexes path only (every name is the tail of its path) and reads it
-# from files (external content), instead of keeping its own copy of every path and name; columnsize=0
-# drops the per-row size table nothing uses (no bm25). detail=full stays: a term of 4+ characters is a
-# phrase of trigrams. files_size serves the size sorts. Queries are unchanged, so a v6 catalog with
-# files_fts(path, name) still answers every one of them (read-only exports open as they are).
-# files_fts must be kept in step by hand: ingest_rows and delete_tape remove a tape's rows from it
-# (the 'delete' command, while the files rows still hold the indexed text) before deleting from files.
+# v7: storage only (external-content files_fts on path, files_size), so a v6 catalog still answers every query.
+# files_fts is kept in step by hand: remove a tape's rows from it while files still holds their paths.
 SCHEMA_V7 = """
 DROP TABLE IF EXISTS files_fts;
 CREATE VIRTUAL TABLE files_fts USING fts5(path, content='files', content_rowid='id',
@@ -136,9 +124,8 @@ FTS_INSERT_TAPE = "INSERT INTO files_fts (rowid, path) SELECT id, path FROM file
 # --------------------------------------------------------------------------- #
 # Content hash: what makes two tapes mirrors
 # --------------------------------------------------------------------------- #
-# v1 left out .DS_Store and three root folders; v2 leaves out everything common.is_ignored_junk names, at
-# any depth (the same rule restore uses to skip litter a mirror lacks), so a tape holding ._* or Icon\r files still
-# matches a copy without them. Schema 6 rehashed every tape to v2.
+# v1 hashes skipped .DS_Store and three root folders; v2 skips all common.is_ignored_junk litter at any depth
+# (the rule restore uses), so a copy without ._* or Icon\r files still matches. Schema 6 rehashed to v2.
 HASH_VERSION = "v2"
 
 
@@ -282,7 +269,7 @@ def open_db(path=None, backfill=True, create=False):
 
 def open_reader(path):
     """A read-only connection for the server's reader pool: never writes, never migrates. Falls back to
-    immutable exactly as _open_readonly does (a WAL catalog on a read-only volume with no -shm)."""
+    immutable like _open_readonly (a WAL catalog on a read-only volume with no -shm)."""
     last = None
     for immutable in (False, True):
         try:
@@ -394,7 +381,7 @@ def _ensure_meta(conn):
 def catalog_uuid(conn):
     try:
         r = conn.execute("SELECT value FROM catalog_meta WHERE key = 'catalog_uuid'").fetchone()
-    except sqlite3.OperationalError:          # no catalog_meta yet (an older catalog opened read-only)
+    except sqlite3.OperationalError:          # no catalog_meta: a catalog opened read-only before it got one
         return None
     return r[0] if r else None
 
@@ -640,15 +627,9 @@ class _Tx:
 
 
 def ingest_rows(conn, serial, tape_fields, rows, before_commit=None):
-    """Shared core for every index source (LTFS XML, BRU deep scan).
-    Replaces all files for this tape from an iterable of row dicts (path, name, parent_dir,
-    size_bytes, mtime, fileuid, is_dir, start_block, xattrs) and rebuilds files_fts and
-    dir_stats, all inside one transaction (nested as a savepoint if one is open).
-    before_commit(conn) runs last, inside it.
-
-    Mirrors: if the files hash the same as another primary tape P, the new rows are rolled back
-    and this tape is linked to P (mirror_of = P) instead, so no file is stored twice. The returned
-    counts then describe P's files and carry mirror_of = {serial, barcode, label}."""
+    """Replace this tape's files (and files_fts, dir_stats) with `rows`, in one transaction; before_commit(conn)
+    runs last, inside it. If the files hash the same as another primary P, the rows are rolled back and the
+    tape becomes P's mirror instead: the counts then describe P and carry mirror_of = {serial, barcode, label}."""
     with _Tx(conn):
         upsert_tape(conn, serial, tape_fields)
         my_mirrors = conn.execute("SELECT tape_serial, content_hash FROM tapes WHERE mirror_of = ? "
@@ -819,9 +800,8 @@ def bru_continuation_fields(conn, h, serial):
 
 
 def _block0_file(meta_file):
-    """The saved block 0 a scan's metadata points at. It is saved beside the metadata, so look there
-    first: older scans stored an absolute path into the code folder, which a moved or copied catalog
-    must not follow."""
+    """The saved block 0 a scan's metadata points at. Look beside the metadata first: block0_path may be
+    an absolute path into the code folder, which a moved or copied catalog must not follow."""
     try:
         b0 = json.loads(Path(meta_file).read_text()).get("block0_path")
     except (OSError, ValueError):

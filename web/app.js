@@ -271,7 +271,7 @@ function addLog(entry) {
 
 /* ---------- live events ---------- */
 /* Snapshots are numbered by the server as they are taken (DriveWorker.snapshot), but they are published
-   from several threads, so an older one can arrive after a newer one: drop it. Equal numbers are the
+   from several threads, so a lower-numbered one can arrive after a higher one: drop it. Equal numbers are the
    same snapshot, so re-applying one is harmless. A restart resets the count, and hello resets it here. */
 let appliedRev = 0;
 function connect() {
@@ -1258,24 +1258,24 @@ setMode('folders');
 /* ---------- restore queue ---------- */
 /* Items: { serial, barcode, type: 'tape'|'dir'|'file', path, file_id, size_bytes, file_count }.
    Kept in localStorage so a reload, or a tape swap that takes a while, never loses the queue. */
-/* One queue per catalog: items carry file ids, and the same id is a different file in another catalog.
-   The queue from before catalogs had ids moves, once, to the first catalog that opens. */
-const LEGACY_QUEUE_KEY = 'lto.restore-queue';
+/* One queue per catalog (QUEUE_KEY_PREFIX.<catalog id>): items carry file ids, and the same id is a different
+   file in another catalog. A queue saved under the bare prefix moves, once, to the first catalog that opens. */
+const QUEUE_KEY_PREFIX = 'lto.restore-queue';
 const DEST_KEY = 'lto.restore-dest';
 const DEFAULT_DEST = '~/Desktop/LTO Restores';
 let queueKey = null;        // null while no catalog is open: nothing is saved
 let queue = [];
 
 function loadQueue(catalogId) {
-  queueKey = catalogId ? `${LEGACY_QUEUE_KEY}.${catalogId}` : LEGACY_QUEUE_KEY;
-  const legacy = localStorage.getItem(LEGACY_QUEUE_KEY);
-  if (catalogId && legacy && legacy !== '[]' && localStorage.getItem(queueKey) === null) {
-    localStorage.setItem(queueKey, legacy);
-    localStorage.removeItem(LEGACY_QUEUE_KEY);
+  queueKey = catalogId ? `${QUEUE_KEY_PREFIX}.${catalogId}` : QUEUE_KEY_PREFIX;
+  const unscoped = localStorage.getItem(QUEUE_KEY_PREFIX);
+  if (catalogId && unscoped && unscoped !== '[]' && localStorage.getItem(queueKey) === null) {
+    localStorage.setItem(queueKey, unscoped);
+    localStorage.removeItem(QUEUE_KEY_PREFIX);
   }
   try { const q = JSON.parse(localStorage.getItem(queueKey) || '[]'); queue = Array.isArray(q) ? q : []; }
   catch (err) { queue = []; }
-  queue = mergeItems([], queue);      // a queue saved before containment existed
+  queue = mergeItems([], queue);      // drop saved items a queued folder or tape already covers
 }
 const itemKey = (q) => `${q.serial}|${q.type}|${q.type === 'file' ? (q.file_id != null ? q.file_id : `p:${q.path}`)
   : (q.type === 'tape' ? '' : q.path)}`;
@@ -1422,7 +1422,7 @@ function mergedDirQueue(e) {
     .map((x) => ({ x, t: tapes.find((t) => t.tape_serial === x.tape_serial) }))
     .filter(({ t }) => restorable(t))
     .map(({ x, t }) => ({ item: dirItem(t, e.path, x.total_bytes ?? null, x.file_count ?? null),
-      // no per-tape stats (an older server): treat each tape as distinct rather than risk skipping one
+      // no per-tape stats: treat each tape as distinct rather than risk skipping one
       content: x.file_count == null ? `tape:${x.tape_serial}` : `${x.file_count}|${x.total_bytes}` })));
 }
 /* Merged file: copies with the same size and modification time are the same file. */
@@ -1715,7 +1715,7 @@ async function pick(cmd, opts = {}) {
 
 /* ---------- catalog: which one is open, the masthead menu, welcome, export ---------- */
 const READ_ONLY = 'This catalog is read-only';
-let catalog = null;          // /api/catalog; { open: true, legacy: true } against an older server
+let catalog = null;          // /api/catalog; { open: true, fixed: true } from a server without it (one fixed catalog)
 let restarting = false;      // a switch is under way: the server is about to come back on another catalog
 const readOnly = () => !!(catalog && catalog.readonly);
 
@@ -1725,12 +1725,12 @@ function setCatalog(c) {
   document.title = open && c.name ? `LTO App — ${c.name}` : 'LTO App';
   $('workspace').hidden = !open;
   $('welcome').hidden = open;
-  $('catalog-menu').hidden = !!c.legacy || !open;
+  $('catalog-menu').hidden = !!c.fixed || !open;
   $('sync-warning').hidden = !c.sync_warning;
   $('sync-warning').textContent = c.sync_warning || '';
-  if (c.legacy) return;
+  if (c.fixed) return;
   /* The app's File > Open Recent reads this cached list, so opening that menu does no I/O. Fire and
-     forget: an older app answers "unknown command", which must never stop the page. */
+     forget: an app without the 'recent' command answers "unknown command", which must never stop the page. */
   if (bridge) {
     try { Promise.resolve(bridge.postMessage({ cmd: 'recent', items: c.recent || [] })).catch(() => {}); }
     catch (err) { /* nothing to do: the menu just stays as it was */ }
@@ -1758,7 +1758,7 @@ function recentItem(r) {
 
 async function loadCatalog() {
   try { return await apiGet('/api/catalog'); }
-  catch (err) { return { open: true, legacy: true, catalog_id: null }; }    // an older server: one fixed catalog
+  catch (err) { return { open: true, fixed: true, catalog_id: null }; }    // no /api/catalog: one fixed catalog
 }
 
 /* Every catalog change restarts the server on the new file; the SSE hello then reloads this page. */
@@ -1893,7 +1893,7 @@ window.ltoMenu = (action, arg) => {
   if (action === 'new') newCatalog();
   else if (action === 'open') openCatalog();
   else if (action === 'switch' && arg) switchTo(arg);
-  else if (action === 'export' && open && !catalog.legacy) showExport();
+  else if (action === 'export' && open && !catalog.fixed) showExport();
   else if (action === 'reveal' && open) revealCatalog();
   else if (action === 'find' && open) { $('q').focus(); $('q').select(); }
 };

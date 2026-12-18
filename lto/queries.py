@@ -118,13 +118,13 @@ EXT_RE = re.compile(r"[a-z0-9]{1,10}")
 FILE_COLS = ("id", "tape_serial", "barcode", "label", "box", "path", "name", "size_bytes", "mtime", "start_block")
 FILES_FROM = "FROM files f JOIN tapes_v t ON t.tape_serial = f.tape_serial"
 # Below this many matching files, walking files_size in order (a random row lookup per index entry, most
-# of them rejected by the filter) loses to scanning the filtered rows and sorting them; see sized_order.
+# of them rejected by the filter) loses to scanning the filtered rows and sorting them; see rows_sql.
 INDEX_ORDER_MIN = 50_000
 
 
 class FileFilter(tuple):
-    """(where_sql, params, order_sql): unpacks exactly as before. Also keeps the tape and box predicates
-    apart from the f.* ones, so list_files can total a folder from dir_stats instead of scanning files."""
+    """Unpacks as (where_sql, params, order_sql). Also keeps the tape and box predicates apart from the
+    f.* ones, so list_files can total a folder from dir_stats instead of scanning files."""
     def __new__(cls, where, params, order, d, sort, ext, tape_where, tape_params):
         self = super().__new__(cls, (where, params, order))
         self.d, self.sort, self.ext = d, sort, ext
@@ -324,8 +324,7 @@ def csv_safe(v):
 
 def iter_files_csv(conn, flt, batch=1000):
     """Yield the export as UTF-8 byte chunks: BOM + header, then one chunk per cursor batch.
-    Same plan choice as list_files: streaming all 1.8M rows of a size sort is faster walking files_size
-    (1.2 s on the 1.89M-row catalog) than scanning and sorting (1.9 s); small sets scan and sort."""
+    Uses the same plan choice as list_files (rows_sql): a large size sort walks files_size."""
     params = flt[1]
     where, order = rows_sql(flt, file_totals(conn, flt)[0])
     cols = ", ".join(("t." if c in ("barcode", "label", "box") else "f.") + c for c in CSV_COLS)

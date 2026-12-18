@@ -19,7 +19,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
 LTO_READ = HERE / "bin" / "lto_read"
-# Historical folder name, kept so settings.json and drive.lock stay shared with older builds.
+# Never rename: every process (CLI, server, app) must agree on this folder's drive.lock and settings.json.
 APP_SUPPORT = Path.home() / "Library" / "Application Support" / "LTO Catalog"
 DRIVE_LOCK_PATH = Path(os.environ.get("LTO_CATALOG_LOCK") or (APP_SUPPORT / "drive.lock"))
 DB_PATH = None          # the open catalog; set_catalog() sets it with INDEX_DIR

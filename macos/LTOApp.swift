@@ -86,12 +86,12 @@ func activity(_ port: Int) -> String? {
         .json?["activity"] as? String
 }
 
-// MARK: - The server: adopt the one on the port, replace an idle older build, or start ours
+// MARK: - The server: adopt the one on the port, replace an idle one from another build, or start ours
 
 final class ServerManager {
     let buildID: String
     private(set) var port = firstPort
-    private(set) var owned = false          // we started it (or replaced an older one): stop it on quit
+    private(set) var owned = false          // we started it (or replaced another build's): stop it on quit
     private(set) var note: String?          // shown as the window subtitle
     private var process: Process?
     private var lifeline: Pipe?             // the server's stdin; it stops (once idle) when this closes
@@ -131,8 +131,8 @@ final class ServerManager {
         return p
     }
 
-    /// Ask an idle older server to stop and wait for the port to free up. Servers from before
-    /// /api/shutdown get SIGTERM, which they handle by stopping cleanly; only when idle.
+    /// Ask an idle server from another build to stop, and wait for the port to free up. A server without
+    /// /api/shutdown (404/405) gets SIGTERM instead, which it handles by stopping cleanly; only when idle.
     private func replace(_ p: Int, ping: [String: Any]) -> Bool {
         let r = http("POST", port: p, path: "/api/shutdown")
         if r.status == 404 || r.status == 405, let pid = ping["pid"] as? Int, activity(p) == "idle" {
@@ -178,7 +178,7 @@ final class ServerManager {
                 owned = true
                 port = p
                 return true
-            case .foreign:                                   // something else answers: give up as before
+            case .foreign:                                   // something else answers: give up after 15 s
                 if foreignSince == nil { foreignSince = Date() }
                 if Date().timeIntervalSince(foreignSince!) > 15 { proc.terminate(); return false }
             case .free:                                      // still opening the catalog

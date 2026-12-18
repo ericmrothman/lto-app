@@ -7,7 +7,7 @@ Commands: scan, watch, deepscan, restore, search, tapes, show, remove, backfill.
 Python 3.9 compatible (macOS /usr/bin/python3).
 
 The library lives in lto/; this file is the CLI and re-exports every lto name, so
-`import lto_catalog as cat` keeps working. Assigning a path here (cat.DB_PATH = ...)
+`import lto_catalog as cat` reaches all of it. Assigning a path here (cat.DB_PATH = ...)
 repoints the whole package, which is how tests aim it at a scratch catalog.
 
 Which catalog: --db, then $LTO_CATALOG_DB, then the app's current catalog (settings.json),
@@ -33,7 +33,7 @@ from lto.drive import DriveBusy, DriveError, drive_lock, lto, sense_str
 from lto.restore import norm_tape_path, restore
 from lto.scan import scan, wait_for_removal
 
-# Full re-export (private helpers included) so code and tests written against the old single file still work.
+# Full re-export, private helpers included: lto_web and the tests reach everything as cat.X.
 for _m in (common, alerts, bruhdr, drive, db, queries, ltfs, bru, _restore_mod, _scan_mod):
     globals().update({k: v for k, v in vars(_m).items()
                       if not k.startswith("__") and not isinstance(v, types.ModuleType)})

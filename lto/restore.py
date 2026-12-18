@@ -133,9 +133,26 @@ def _unique(p):
 
 
 def _inside(folder, target):
+    """Does target's parent, symlinks resolved, stay within folder?"""
     root = os.path.realpath(folder)
-    return os.path.realpath(os.path.dirname(target)).startswith(root + os.sep) or \
-        os.path.realpath(os.path.dirname(target)) == root
+    parent = os.path.realpath(os.path.dirname(target))
+    return parent == root or parent.startswith(root + os.sep)
+
+
+def _load_expected_hashes(conn, file_ids):
+    """The tape index's hashes for these files: ({id: md5}, {id: xxh64}), lowercase, malformed ones dropped."""
+    md5s, xxhs = {}, {}
+    ids = list(file_ids)
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        for fid, key, v in conn.execute(f"SELECT file_id, key, value FROM file_xattrs WHERE key IN (?, ?) COLLATE NOCASE "
+                                        f"AND file_id IN ({','.join('?' * len(chunk))})", [MD5_KEY, XXH_KEY] + chunk):
+            v = (v or "").strip()
+            if key.lower() == MD5_KEY.lower() and re.fullmatch(r"[0-9a-fA-F]{32}", v):
+                md5s[fid] = v.lower()
+            elif key.lower() == XXH_KEY.lower() and re.fullmatch(r"[0-9a-fA-F]{16}", v):
+                xxhs[fid] = v.lower()
+    return md5s, xxhs
 
 
 def restore(conn, serial, items, dest_dir, eject=False, log=print, on_progress=None, on_start=None):
@@ -346,28 +363,21 @@ def _restore(conn, serial, items, dest_dir, eject, log, on_progress, on_start):
     log(f"Restoring into {folder}")
 
     by_id = {f["id"]: f for f in files}
-    expected, expected_xxh = {}, {}
-    ids = list(by_id)
-    for i in range(0, len(ids), 500):
-        chunk = ids[i:i + 500]
-        for fid, key, v in conn.execute(f"SELECT file_id, key, value FROM file_xattrs WHERE key IN (?, ?) COLLATE NOCASE "
-                                        f"AND file_id IN ({','.join('?' * len(chunk))})", [MD5_KEY, XXH_KEY] + chunk):
-            v = (v or "").strip()
-            if key.lower() == MD5_KEY.lower() and re.fullmatch(r"[0-9a-fA-F]{32}", v):
-                expected[fid] = v.lower()
-            elif key.lower() == XXH_KEY.lower() and re.fullmatch(r"[0-9a-fA-F]{16}", v):
-                expected_xxh[fid] = v.lower()
+    expected, expected_xxh = _load_expected_hashes(conn, by_id)
 
     total_bytes = sum(f["size_bytes"] or 0 for f in files)
-    s = {"ok": False, "stopped": False, "serial": serial, "barcode": primary["barcode"], "label": primary["label"],
-         "name": name, "dest_folder": folder, "files_requested": len(files), "files_restored": 0, "files_failed": 0,
-         "md5_verified": 0, "md5_mismatches": 0, "md5_missing": 0, "bytes_restored": 0, "spanned_parts": 0,
-         "seconds": 0, "error": None, "source_serial": src["tape_serial"], "source_name": src_name}
+    summary = {"ok": False, "stopped": False, "serial": serial, "barcode": primary["barcode"],
+               "label": primary["label"], "name": name, "dest_folder": folder, "files_requested": len(files),
+               "files_restored": 0, "files_failed": 0, "md5_verified": 0, "md5_mismatches": 0, "md5_missing": 0,
+               "bytes_restored": 0, "spanned_parts": 0, "seconds": 0, "error": None,
+               "source_serial": src["tape_serial"], "source_name": src_name}
     problems = []           # (path, what) for the report
     joins = []
     created_dirs = set()
+    live = {"current": None, "rate": None, "mbps": None, "written": 0}    # from lto_read's progress events
 
-    def place(f, src, size, md5, suffix="", zero_len=0, xxh=None):
+    def place(f, staged, size, md5, suffix="", zero_len=0, xxh=None):
+        """Move a staged file (or create an empty one) into place, never overwriting; verify its hash."""
         parts = safe_rel(f["path"])
         if not parts:
             raise OSError("empty path")
@@ -376,56 +386,79 @@ def _restore(conn, serial, items, dest_dir, eject, log, on_progress, on_start):
             raise OSError(f"unsafe path {f['path']!r}")
         os.makedirs(os.path.dirname(target), exist_ok=True)
         target = _unique(target)
-        if src is None:
+        if staged is None:
             with open(target, "xb") as zf:
                 if zero_len:
                     zf.truncate(zero_len)
         else:
-            os.replace(src, target)
+            os.replace(staged, target)
         t = iso_epoch(f["mtime"])
         if t is not None:
             with contextlib.suppress(OSError):
                 os.utime(target, (t, t))
-        s["files_restored"] += 1
-        s["bytes_restored"] += size
+        summary["files_restored"] += 1
+        summary["bytes_restored"] += size
         if suffix:
             return target, "partial"
         want = expected.get(f["id"])
         if not want and expected_xxh.get(f["id"]) and xxh:
             if xxh.lower() == expected_xxh[f["id"]]:
-                s["md5_verified"] += 1             # counted with the MD5s: one "verified" number for the user
+                summary["md5_verified"] += 1       # counted with the MD5s: one "verified" number for the user
                 return target, "verified"
-            s["md5_mismatches"] += 1
+            summary["md5_mismatches"] += 1
             problems.append((f["path"], f"XXH64 mismatch: tape index says {expected_xxh[f['id']]}, restored file is {xxh}"))
             log(f"WARNING: XXH64 mismatch: {f['path']}")
             return target, "mismatch"
         if not want:
-            s["md5_missing"] += 1
+            summary["md5_missing"] += 1
             return target, "no_hash"
         if md5 and md5.lower() == want:
-            s["md5_verified"] += 1
+            summary["md5_verified"] += 1
             return target, "verified"
-        s["md5_mismatches"] += 1
+        summary["md5_mismatches"] += 1
         problems.append((f["path"], f"MD5 mismatch: tape index says {want}, restored file is {md5}"))
         log(f"WARNING: MD5 mismatch: {f['path']}")
         return target, "mismatch"
 
     def fail(f, why):
-        s["files_failed"] += 1
+        summary["files_failed"] += 1
         problems.append((f["path"], why))
         log(f"Could not restore {f['path']}: {why}")
 
-    state_p = {"files_done": 0, "current": None, "rate": None, "written": 0}
+    def place_bru(f, msg, staged):
+        """Place one BRU file, or its part of a file that spans tapes. False if it failed instead."""
+        size = msg.get("bytes_written") or 0
+        e = bru_info.get(f["id"]) or {}
+        # The catalog's deep scan says whether this file spans tapes; the reader's
+        # 'truncated' only says the data stopped at a filemark or end of data.
+        cont, trunc = bool(e.get("continued")), bool(e.get("truncated"))
+        here = e.get("measured_bytes")
+        if msg.get("truncated") and not trunc and here is not None and size < here:
+            with contextlib.suppress(OSError):
+                os.unlink(staged)
+            fail(f, f"the tape ended after {size:,} of {here:,} bytes")
+            return False
+        if cont or trunc:
+            idx, tot = (2 if cont else 1), (3 if cont and trunc else 2)
+            target, _ = place(f, staged, size, None, f".part{idx}-of-{tot}")
+            summary["spanned_parts"] += 1
+            joins.append((target, idx, tot))
+            return True
+        if f["size_bytes"] is not None and size != f["size_bytes"]:
+            log(f"WARNING: {f['path']}: restored {size:,} bytes, catalog says {f['size_bytes']:,}")
+            problems.append((f["path"], f"size {size} differs from catalog {f['size_bytes']}"))
+        place(f, staged, size, msg.get("md5"))
+        return True
 
     def report(phase):
-        done_b = state_p["written"]
-        rate = state_p["rate"]
+        done_b = live["written"]
+        rate = live["rate"]
         eta = int((total_bytes - done_b) / (rate * 1e6)) if rate and total_bytes > done_b else None
         progress({"phase": phase, "serial": serial, "name": name, "source_name": src_name if from_mirror else None,
                   "bytes_done": done_b, "total_bytes": total_bytes,
-                  "files_done": s["files_restored"] + s["files_failed"], "total_files": len(files),
-                  "mb_per_sec": state_p.get("mbps"), "md5_verified": s["md5_verified"],
-                  "md5_mismatches": s["md5_mismatches"], "current_file": state_p["current"], "eta_s": eta,
+                  "files_done": summary["files_restored"] + summary["files_failed"], "total_files": len(files),
+                  "mb_per_sec": live["mbps"], "md5_verified": summary["md5_verified"],
+                  "md5_mismatches": summary["md5_mismatches"], "current_file": live["current"], "eta_s": eta,
                   "dest_folder": folder})
 
     try:
@@ -451,55 +484,32 @@ def _restore(conn, serial, items, dest_dir, eject, log, on_progress, on_start):
             def on_event(msg):
                 typ = msg.get("type")
                 if typ == "progress":
-                    state_p["mbps"] = msg.get("mb_per_sec")
-                    state_p["rate"] = msg.get("avg_mb_per_sec")
-                    state_p["written"] = msg.get("bytes_written") or 0
+                    live["mbps"] = msg.get("mb_per_sec")
+                    live["rate"] = msg.get("avg_mb_per_sec")
+                    live["written"] = msg.get("bytes_written") or 0
                     cur = by_id.get(msg.get("current_id"))
-                    state_p["current"] = cur["path"] if cur else None
-                    report("restoring" if state_p["written"] else "seeking")
-                elif typ == "file":
-                    f = by_id.get(msg.get("id"))
-                    if f is None:
-                        return
-                    src = os.path.join(stage, str(f["id"]))
-                    if not msg.get("ok"):
-                        fail(f, msg.get("error") or "read failed")
-                        return
-                    size = msg.get("bytes_written") or 0
-                    if fmt == "ltfs":
-                        size = f["size_bytes"] or 0
-                        place(f, src, size, msg.get("md5"), xxh=msg.get("xxh64"))
-                    else:
-                        e = bru_info.get(f["id"]) or {}
-                        # The catalog's deep scan says whether this file spans tapes; the reader's
-                        # 'truncated' only says the data stopped at a filemark or end of data.
-                        cont, trunc = bool(e.get("continued")), bool(e.get("truncated"))
-                        here = e.get("measured_bytes")
-                        if msg.get("truncated") and not trunc and here is not None and size < here:
-                            with contextlib.suppress(OSError):
-                                os.unlink(src)
-                            fail(f, f"the tape ended after {size:,} of {here:,} bytes")
-                            return
-                        if cont or trunc:
-                            idx, tot = (2 if cont else 1), (3 if cont and trunc else 2)
-                            suffix = f".part{idx}-of-{tot}"
-                            target, _ = place(f, src, size, None, suffix)
-                            s["spanned_parts"] += 1
-                            joins.append((target, idx, tot))
-                        else:
-                            if f["size_bytes"] is not None and size != f["size_bytes"]:
-                                log(f"WARNING: {f['path']}: restored {size:,} bytes, catalog says "
-                                    f"{f['size_bytes']:,}")
-                                problems.append((f["path"], f"size {size} differs from catalog {f['size_bytes']}"))
-                            place(f, src, size, msg.get("md5"))
-                    state_p["current"] = f["path"]
-                    report("restoring")
+                    live["current"] = cur["path"] if cur else None
+                    report("restoring" if live["written"] else "seeking")
+                    return
+                f = by_id.get(msg.get("id")) if typ == "file" else None
+                if f is None:
+                    return
+                if not msg.get("ok"):
+                    fail(f, msg.get("error") or "read failed")
+                    return
+                staged = os.path.join(stage, str(f["id"]))
+                if fmt == "ltfs":
+                    place(f, staged, f["size_bytes"] or 0, msg.get("md5"), xxh=msg.get("xxh64"))
+                elif not place_bru(f, msg, staged):
+                    return
+                live["current"] = f["path"]
+                report("restoring")
 
             done_msg = run_stream(common.LTO_READ, "extract", "--plan", plan_path, "--stage-dir", stage,
                                   on_event=on_event, on_start=on_start, sigint_msg=SIGINT_MSG)
-            s["stopped"] = was_stopped(done_msg)
-            if not s["stopped"] and done_msg.get("error"):
-                s["error"] = done_msg["error"]
+            summary["stopped"] = was_stopped(done_msg)
+            if not summary["stopped"] and done_msg.get("error"):
+                summary["error"] = done_msg["error"]
         for p, mtime in sorted(created_dirs, key=lambda x: -x[0].count(os.sep)):    # deepest first
             t = iso_epoch(mtime)
             if t is not None:
@@ -513,26 +523,27 @@ def _restore(conn, serial, items, dest_dir, eject, log, on_progress, on_start):
                 rf.write(f"Restore of {name} (serial {serial}){via}, {now_iso()}\n\n")
                 for p, why in problems:
                     rf.write(f"{p}\n    {why}\n")
-        unfinished = len(files) - s["files_restored"] - s["files_failed"]
-        if unfinished and not s["stopped"] and not s["error"]:
-            s["error"] = f"{unfinished} file(s) were not reported by lto_read"
-        s["ok"] = not s["stopped"] and not s["error"] and s["files_failed"] == 0 and s["md5_mismatches"] == 0
-        s["seconds"] = round(time.monotonic() - t_start, 1)
-        if s["stopped"]:
-            log(f"Restore stopped: {s['files_restored']:,} of {len(files):,} file(s) restored into {folder}.")
+        unfinished = len(files) - summary["files_restored"] - summary["files_failed"]
+        if unfinished and not summary["stopped"] and not summary["error"]:
+            summary["error"] = f"{unfinished} file(s) were not reported by lto_read"
+        summary["ok"] = (not summary["stopped"] and not summary["error"]
+                         and summary["files_failed"] == 0 and summary["md5_mismatches"] == 0)
+        summary["seconds"] = round(time.monotonic() - t_start, 1)
+        if summary["stopped"]:
+            log(f"Restore stopped: {summary['files_restored']:,} of {len(files):,} file(s) restored into {folder}.")
         else:
-            log(f"Restore finished: {s['files_restored']:,} of {len(files):,} file(s), {human(s['bytes_restored'])}, "
-                f"{s['md5_verified']:,} MD5 verified"
-                + (f", {s['md5_mismatches']:,} MD5 MISMATCH" if s["md5_mismatches"] else "")
-                + (f", {s['files_failed']:,} failed" if s["files_failed"] else "")
-                + (f" ({s['error']})" if s["error"] else "") + ".")
+            log(f"Restore finished: {summary['files_restored']:,} of {len(files):,} file(s), "
+                f"{human(summary['bytes_restored'])}, {summary['md5_verified']:,} MD5 verified"
+                + (f", {summary['md5_mismatches']:,} MD5 MISMATCH" if summary["md5_mismatches"] else "")
+                + (f", {summary['files_failed']:,} failed" if summary["files_failed"] else "")
+                + (f" ({summary['error']})" if summary["error"] else "") + ".")
         report("done")
-        return s
+        return summary
     finally:
         shutil.rmtree(stage, ignore_errors=True)
         with contextlib.suppress(OSError):
             os.rmdir(folder)            # only if nothing at all was restored
-        finish_tape(s["ok"] and eject, log)
+        finish_tape(summary["ok"] and eject, log)
 
 
 def _zeros_md5(n):

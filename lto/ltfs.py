@@ -306,14 +306,10 @@ def _backward_search(part, path, bufsize, log, meta, vol_uuid, max_marks=8):
 
 
 def eod_fallback(partial, parts_to_try, ip, vol_uuid, bufsize, log, warn, meta, base, dp_used=None):
-    """No usable VCI: read the last index before EOD on every partition and keep the one with the
-    highest generationnumber (ties go to the index partition). An LTFS volume writes a fresh index
-    to the data partition on sync, so partition 0 can hold an old (even empty) generation while the
-    real one sits on partition 1.
-
-    When the data partition's last index is missing, torn, or only generation 1 although more than
-    1 GiB is written there (an interrupted write), walk partition 1 back filemark by filemark
-    for a periodic-sync index. The winner is moved to `partial`; returns its header or None."""
+    """No usable VCI: keep the highest-generation index found before EOD on any partition (ties go to the
+    index partition), since a sync writes only to the data partition. If the data partition's last index
+    is missing, torn, or generation 1 under more than 1 GiB of data, walk partition 1 back for a periodic-
+    sync index. The winner is moved to `partial`; returns its header or None."""
     best, tried = None, []
     for part in dict.fromkeys(parts_to_try):
         log(f"  fallback: partition {part}: space-eod -> space-fm -2 -> space-fm +1 -> read-to-fm")
@@ -370,10 +366,11 @@ def eod_fallback(partial, parts_to_try, ip, vol_uuid, bufsize, log, warn, meta, 
                 path.unlink()
 
 
-def scan_ltfs(conn, meta, warn, log, force, tmpdir, serial, base, fields, summary, a0, a1,
+def scan_ltfs(conn, *, meta, warn, log, force, tmpdir, serial, base, fields, summary, a0, a1,
               single_partition, mam_label):
     """The LTFS part of a scan, once block 0 says VOL1/LTFS: read the label, find the newest index
-    (VCI, else the EOD fallback), save it under indexes/ and ingest it unless already cataloged."""
+    (VCI, else the EOD fallback), save it under indexes/ and ingest it unless already cataloged.
+    Fills meta, fields and summary in place; returns summary."""
     # 3. LTFS label: consume the filemark after VOL1, then read <ltfslabel>
     lbl_path = tmpdir / "ltfslabel.xml"
     for attempt in range(2):
@@ -444,7 +441,7 @@ def scan_ltfs(conn, meta, warn, log, force, tmpdir, serial, base, fields, summar
         {"method": "vci", "partition": target[2], "block": target[3], "generation": target[0]} if target else
         {"method": "fallback-eod"})
 
-    # 6. Skip if this exact index generation is already cataloged
+    # 5. Skip if this exact index generation is already cataloged
     if target and not force:
         row = conn.execute("SELECT index_generation FROM tapes WHERE tape_serial = ? AND volume_uuid IS ? "
                            "AND index_generation = ?", (serial, vol_uuid, expected_gen)).fetchone()
@@ -459,7 +456,7 @@ def scan_ltfs(conn, meta, warn, log, force, tmpdir, serial, base, fields, summar
             summary["label"] = conn.execute("SELECT label FROM tapes_v WHERE tape_serial = ?", (serial,)).fetchone()[0]
             return summary
 
-    # 5. Read the index straight into indexes/
+    # 6. Read the index straight into indexes/
     partial = common.INDEX_DIR / f"{base}_gen{expected_gen if expected_gen is not None else 'X'}.xml.partial"
     hdr = None
     if target:

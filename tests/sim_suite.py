@@ -857,6 +857,17 @@ if mode == "reader":                      # lto_read-like: SIGTERM or SIGINT -> 
         out({"type": "file", "id": i, "ok": True})
         time.sleep(0.02)
     out({"type": "done", "ok": True})
+elif mode == "reader2":                   # lto_read-like: the 1st SIGINT finishes the read, the 2nd forces release
+    ints = []
+    signal.signal(signal.SIGINT, lambda *a: (note("int"), ints.append(1)))
+    for i in range(400):
+        if len(ints) >= 2:
+            out({"type": "file", "id": 9998, "ok": True})
+            out({"type": "done", "ok": False, "stopped": True, "forced": True})
+            sys.exit(0)
+        out({"type": "file", "id": i, "ok": True})
+        time.sleep(0.02)
+    out({"type": "done", "ok": True})
 elif mode == "crash":                     # a file event carries ok, then the tool dies without a summary
     out({"type": "file", "id": 1, "ok": True})
     sys.exit(3)
@@ -901,6 +912,18 @@ elif case == "sigint":
             os.killpg(os.getpgrp(), signal.SIGINT)          # Ctrl-C reaches the whole foreground group
     s = drive.run_stream(py, "-I", fake, "reader", mark, on_event=on, sigint_msg="[stopping]")
     res.update(summary=s, after_stop=any(m.get("id") == 9999 for m in got), stopped=drive.was_stopped(s))
+elif case == "sigint2":
+    got, late, phase = [], [], []
+    def on(m):
+        if len(phase) == 2:
+            late.append(m)                                  # dispatched after the 2nd Ctrl-C: must not happen
+        got.append(m)
+        if len(got) == 3 or (len(phase) == 1 and len(got) == phase[0] + 3):
+            phase.append(len(got))
+            os.killpg(os.getpgrp(), signal.SIGINT)
+    s = drive.run_stream(py, "-I", fake, "reader2", mark, on_event=on, sigint_msg="[stopping]")
+    res.update(summary=s, presses=len(phase), late=len(late), stopped=drive.was_stopped(s),
+               forced_seen=any(m.get("id") == 9998 for m in got))
 else:
     res["summary"] = drive.run_stream(py, "-I", fake, case, mark)
 print(json.dumps(res))
@@ -935,6 +958,11 @@ def t_run_stream():
     s = r["summary"]
     check("first Ctrl-C: keeps dispatching (the file read in flight is kept), summary says stopped",
           r["after_stop"] and r["stopped"] and s.get("_interrupted") and s.get("stopped"), str(r))
+    r = _stream_case("sigint2")
+    s = r["summary"]
+    check("second Ctrl-C: on_event stops at once, the summary is still drained",
+          r["presses"] == 2 and r["late"] == 0 and not r["forced_seen"] and s.get("forced")
+          and s.get("_interrupted") and r["stopped"], str(r))
 
 
 ENOSPC_DRIVER = r'''

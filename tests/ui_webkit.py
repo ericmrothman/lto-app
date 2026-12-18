@@ -181,7 +181,7 @@ def run_ui(tape_a, tape_b, src):
         page.add_init_script("""
             if (!sessionStorage.getItem('seeded')) {
               sessionStorage.setItem('seeded', '1');
-              localStorage.setItem('lto.drive-tab', 'write');      // a tab an older build saved: falls back to Scan
+              localStorage.setItem('lto.drive-tab', 'write');      // a saved tab that no longer exists: falls back to Scan
               localStorage.setItem('lto.chime', '0');
             }
         """)
@@ -392,7 +392,7 @@ def run_reforge_checks(browser, page):
     check("a newer snapshot applies", r["newer"] == "newer", r)
     check("an older snapshot arriving later is dropped", r["afterOlder"] == "newer" and r["appliedAfterOlder"] == r["R"] + 10, r)
     check("the same revision again applies (idempotent)", r["sameRevision"] == "same", r)
-    check("a snapshot without a revision (older server) applies", r["unnumbered"] == "unnumbered", r)
+    check("a snapshot without a revision applies", r["unnumbered"] == "unnumbered", r)
     check("hello resets the count (a restarted server starts over)", r["helloReset"] == 3 and r["afterRestart"] == "after-restart", r)
     check("renderScanner itself is not gated (direct calls still render)", r["directCall"] == "direct", r)
     p2.close()

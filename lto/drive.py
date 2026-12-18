@@ -25,14 +25,46 @@ _drive_depth = 0                    # nesting depth of the owning thread (guarde
 _drive_file = None                  # the one open lock-file fd while depth > 0
 
 
+def _acquire_flock(fd, blocking, deadline):
+    """Exclusive flock on fd. Non-blocking: retry every 50 ms until deadline, then BlockingIOError."""
+    flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+    while True:
+        try:
+            fcntl.flock(fd, flags)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
+def _open_drive_lock(blocking, deadline):
+    """Open and flock DRIVE_LOCK_PATH, write our PID into it (a hint for people), return the open file."""
+    common.DRIVE_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    f = open(common.DRIVE_LOCK_PATH, "a+")
+    try:
+        _acquire_flock(f.fileno(), blocking, deadline)
+    except BlockingIOError:
+        f.close()
+        raise DriveBusy("the drive is in use by another LTO App process (CLI or web app)")
+    except BaseException:
+        f.close()
+        raise
+    with contextlib.suppress(OSError):
+        f.seek(0)
+        f.truncate()
+        f.write(f"{os.getpid()}\n")
+        f.flush()
+    return f
+
+
 @contextlib.contextmanager
 def drive_lock(blocking=False, grace_s=1.5):
     """Advisory flock on DRIVE_LOCK_PATH (one per Mac, not per catalog), re-entrant within a thread.
-    Non-blocking callers retry every 50 ms for grace_s seconds (so the web app's brief
-    background probe never makes a CLI command fail), then raise DriveBusy.
-    grace_s=0 gives up at once (the background probe itself uses that)."""
+    Non-blocking callers wait up to grace_s for the thread lock and the flock together, so the web app's
+    brief background probe never fails a CLI command, then raise DriveBusy. grace_s=0 gives up at once."""
     global _drive_depth, _drive_file
-    deadline = time.monotonic() + (0 if blocking else max(0.0, grace_s))
+    deadline = time.monotonic() + (0 if blocking else max(0.0, grace_s))   # one budget for both locks
     if blocking:
         got = _drive_rlock.acquire()
     elif grace_s > 0:
@@ -43,28 +75,7 @@ def drive_lock(blocking=False, grace_s=1.5):
         raise DriveBusy("the drive is in use by another task in this LTO App process", local=True)
     try:
         if _drive_depth == 0:
-            common.DRIVE_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-            f = open(common.DRIVE_LOCK_PATH, "a+")
-            try:
-                while True:
-                    try:
-                        fcntl.flock(f.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
-                        break
-                    except BlockingIOError:
-                        if time.monotonic() >= deadline:
-                            raise
-                        time.sleep(0.05)
-            except BlockingIOError:
-                f.close()
-                raise DriveBusy("the drive is in use by another LTO App process (CLI or web app)")
-            except BaseException:
-                f.close()
-                raise
-            try:
-                f.seek(0); f.truncate(); f.write(f"{os.getpid()}\n"); f.flush()
-            except OSError:
-                pass
-            _drive_file = f
+            _drive_file = _open_drive_lock(blocking, deadline)
         _drive_depth += 1
     except BaseException:
         _drive_rlock.release()      # flock failed: depth untouched
@@ -145,54 +156,58 @@ def _drain(proc):
             pass
 
 
-def run_stream(exe, *args, on_event=None, on_start=None, sigint_msg=None):
-    """Run a streaming tool (lto_read extract / bru-scan) and pass each NDJSON object on
-    stdout to on_event. Returns the summary, the last object whose type is "done" or that has no type at all
-    (an open failure or usage error), never a file event that happens to carry "ok"; with "_rc" (the exit
-    code) and "_interrupted" (Ctrl-C was pressed). No summary: {"ok": False, "error": "... exited without a
-    summary (rc=N)"}. on_start(proc) / on_start(None) brackets the child so a caller can signal it.
+def _ndjson_dict(line):
+    """One NDJSON line as a dict, or None for anything else (a stray print, a torn line)."""
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    return msg if isinstance(msg, dict) else None
 
-    Ctrl-C reaches the child too, which stops on its own. The first Ctrl-C prints sigint_msg; events keep
-    flowing, so a file the reader finishes is still kept. The second stops dispatching (the child
-    force-releases the drive) and only drains the pipe for the summary; any further one kills the child.
-    on_event raising (a full disk while placing a restored file, say): the child gets SIGTERM and is
-    drained and reaped before the exception goes on, so nothing still holds the drive while the caller's
-    cleanup rewinds and releases the drive lock."""
+
+def run_stream(exe, *args, on_event=None, on_start=None, sigint_msg=None):
+    """Run a streaming tool (lto_read extract / bru-scan), passing each NDJSON object to on_event.
+    Returns the summary: the last object typed "done" or untyped (an open or usage error), never a file
+    event that happens to carry "ok"; plus "_rc" and "_interrupted". on_start(proc) / on_start(None)
+    brackets the child so a caller can signal it.
+
+    Ctrl-C reaches the child too. The 1st press prints sigint_msg and keeps dispatching, so a file the
+    reader finishes is still kept; the 2nd stops dispatching and only drains for the summary; the 3rd
+    kills the child. If on_event raises, the child is terminated and reaped before the exception
+    propagates, so the drive is free by the time the caller's cleanup rewinds it."""
     proc = subprocess.Popen([str(exe)] + [str(a) for a in args], stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, text=True, errors="replace")
     if on_start:
         on_start(proc)
-    summary, presses, rc = None, 0, None
+    summary, presses = None, 0
     try:
-        try:
-            while True:
-                try:
-                    for line in proc.stdout:
-                        try:
-                            msg = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-                        if not isinstance(msg, dict):
-                            continue
-                        if msg.get("type") == "done" or "type" not in msg:
-                            summary = msg
-                        if on_event and presses < 2:
-                            on_event(msg)
+        while True:
+            # on_event stays inside this try: a Ctrl-C during it counts as a press, not a failure.
+            try:
+                line = proc.stdout.readline()
+                if not line:
                     break
-                except KeyboardInterrupt:
-                    presses += 1
-                    if presses == 1 and sigint_msg:
-                        print("\n" + sigint_msg, file=sys.stderr)
-                    if presses >= 3:
-                        with contextlib.suppress(OSError):
-                            proc.kill()
-        except BaseException:
-            with contextlib.suppress(OSError):
-                proc.terminate()
-            _drain(proc)
-            _reap(proc)
-            raise
+                msg = _ndjson_dict(line)
+                if msg is None:
+                    continue
+                if msg.get("type") == "done" or "type" not in msg:
+                    summary = msg
+                if on_event and presses < 2:
+                    on_event(msg)
+            except KeyboardInterrupt:
+                presses += 1
+                if presses == 1 and sigint_msg:
+                    print("\n" + sigint_msg, file=sys.stderr)
+                if presses >= 3:
+                    with contextlib.suppress(OSError):
+                        proc.kill()
         rc = _reap(proc)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+        _drain(proc)
+        _reap(proc)
+        raise
     finally:
         if on_start:
             on_start(None)
@@ -220,10 +235,9 @@ def was_stopped(s):
 
 
 def finish_tape(eject, log=None, record=None, ensure_p0=False):
-    """End a tape job: unload the tape (eject) or rewind it. Each caller decides eject (usually: asked for,
-    and the job succeeded). log, if given, hears about the unload and any failure. record (a dict) keeps the
-    raw results as final_unload / final_rewind / final_locate. ensure_p0: if the rewind left partition 1
-    current, locate to partition 0, block 0. Returns the unload or rewind result."""
+    """Unload the tape (eject) or rewind it, logging any failure to log. record, if given, keeps the raw
+    results (final_unload / final_rewind / final_locate). ensure_p0 also locates to partition 0 when the
+    rewind left partition 1 current. Returns the unload or rewind result."""
     say = log or (lambda m: None)
     if eject:
         say("Ejecting the tape.")

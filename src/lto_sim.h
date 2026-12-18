@@ -78,7 +78,12 @@ static void sim_kv(const char *path, void (*fn)(const char *k, const char *v))
 }
 
 static int hexv(int c)
-{ return (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1; }
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
 
 static void sim_cfg(const char *k, const char *v)
 {
@@ -400,14 +405,18 @@ static void sim_space(scsi_result *r, int code, int32_t count)
             if (S.blk >= S.nrec[p]) { sim_sense(r, 8, 0x00, 0x05, 0, 0, 0, left); return; }
             sim_rec_get(p, S.blk, &rec);
             S.blk++;
-            if (rec.type == 1) { if (code == 1) left--; else { sim_sense(r, 0, 0x00, 0x01, 1, 0, 0, left - 1); return; } }
-            else if (code == 0) left--;
+            if (rec.type == 1) {
+                if (code != 1) { sim_sense(r, 0, 0x00, 0x01, 1, 0, 0, left - 1); return; }
+                left--;
+            } else if (code == 0) left--;
         } else {
             if (S.blk == 0) { sim_sense(r, 0, 0x00, 0x04, 0, 1, 0, left); return; }
             sim_rec_get(p, S.blk - 1, &rec);
             S.blk--;
-            if (rec.type == 1) { if (code == 1) left--; else { sim_sense(r, 0, 0x00, 0x01, 1, 0, 0, left - 1); return; } }
-            else if (code == 0) left--;
+            if (rec.type == 1) {
+                if (code != 1) { sim_sense(r, 0, 0x00, 0x01, 1, 0, 0, left - 1); return; }
+                left--;
+            } else if (code == 0) left--;
         }
     }
     r->status = kSCSITaskStatus_GOOD;
@@ -423,10 +432,21 @@ static void sim_read6(scsi_result *r, uint8_t *out, const uint8_t *cdb)
     S.blk++;
     if (rec.type == 1) { sim_sense(r, 0, 0x00, 0x01, 1, 0, 0, want); return; }
     uint32_t give = rec.len < want ? rec.len : want;
-    if (give && pread(S.fd_dat[p], out, give, (off_t)rec.off) != (ssize_t)give) { sim_sense(r, 3, 0x11, 0, 0, 0, 0, want); return; }
+    if (give && pread(S.fd_dat[p], out, give, (off_t)rec.off) != (ssize_t)give) {
+        sim_sense(r, 3, 0x11, 0, 0, 0, 0, want);
+        return;
+    }
     r->realized = give;
-    if (rec.len > want) { sim_sense(r, 0, 0, 0, 0, 0, 1, (int64_t)want - (int64_t)rec.len); r->realized = give; return; }
-    if (rec.len < want && !sili) { sim_sense(r, 0, 0, 0, 0, 0, 1, (int64_t)(want - rec.len)); r->realized = give; return; }
+    if (rec.len > want) {
+        sim_sense(r, 0, 0, 0, 0, 0, 1, (int64_t)want - (int64_t)rec.len);
+        r->realized = give;
+        return;
+    }
+    if (rec.len < want && !sili) {
+        sim_sense(r, 0, 0, 0, 0, 0, 1, (int64_t)(want - rec.len));
+        r->realized = give;
+        return;
+    }
     r->status = kSCSITaskStatus_GOOD;
 }
 
@@ -484,8 +504,19 @@ static void sim_exec(scsi_result *r, void *buf, uint64_t len, UInt8 dir)
     case 0x1A: sim_mode_sense(r, 0, b, c[4] < len ? c[4] : len, c); break;
     case 0x5A: { uint64_t a = be16(c + 7); sim_mode_sense(r, 1, b, a < len ? a : len, c); break; }
     case 0x1B:                                                           /* LOAD/UNLOAD */
-        if (c[4] & 1) { char p[PATH_MAX]; sim_path(p, sizeof p, S.root, "unloaded"); unlink(p); S.unloaded = 0; S.loads++; }
-        else { char p[PATH_MAX]; sim_path(p, sizeof p, S.root, "unloaded"); int fd = open(p, O_CREAT | O_WRONLY, 0644); if (fd >= 0) close(fd); S.unloaded = 1; }
+        if (c[4] & 1) {
+            char p[PATH_MAX];
+            sim_path(p, sizeof p, S.root, "unloaded");
+            unlink(p);
+            S.unloaded = 0;
+            S.loads++;
+        } else {
+            char p[PATH_MAX];
+            sim_path(p, sizeof p, S.root, "unloaded");
+            int fd = open(p, O_CREAT | O_WRONLY, 0644);
+            if (fd >= 0) close(fd);
+            S.unloaded = 1;
+        }
         S.part = 0; S.blk = 0;
         break;
     case 0x34: {                                                         /* READ POSITION, long form */

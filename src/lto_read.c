@@ -685,7 +685,10 @@ static int cmd_bru_scan(uint32_t bufsize, const char *out, const char *from_file
     s.out = fopen(out, "w");
     if (!s.out) { err = "cannot open --out file"; err_no = errno; }
     if (!err && lp_path && !(s.lp = fopen(lp_path, "w"))) { err = "cannot open --long-path-dump file"; err_no = errno; }
-    if (!err && from_file && (in_fd = open(from_file, O_RDONLY)) < 0) { err = "cannot open --from-file"; err_no = errno; }
+    if (!err && from_file && (in_fd = open(from_file, O_RDONLY)) < 0) {
+        err = "cannot open --from-file";
+        err_no = errno;
+    }
     if (err) {
         if (s.out) fclose(s.out);
         if (s.lp) fclose(s.lp);
@@ -866,7 +869,11 @@ static const char *rd_next(rd_t *d, uint64_t *n)
         off_t at = (off_t)(d->blk * d->rec);
         ssize_t k;
         do { k = pread(d->fd, g_buf, d->rec, at); } while (k < 0 && errno == EINTR);
-        if (k < 0) { snprintf(d->err, sizeof d->err, "read --from-file: %s", strerror(errno)); d->pos_valid = 0; return "error"; }
+        if (k < 0) {
+            snprintf(d->err, sizeof d->err, "read --from-file: %s", strerror(errno));
+            d->pos_valid = 0;
+            return "error";
+        }
         if (k == 0) return "eod";
         *n = (uint64_t)k; d->blk++; d->bytes_read += *n;
         return "data";
@@ -878,7 +885,8 @@ static const char *rd_next(rd_t *d, uint64_t *n)
     if (!strcmp(r.result, "filemark")) { d->blk++; return "filemark"; }
     if (!strcmp(r.result, "eod") || !strcmp(r.result, "eom")) return r.result;
     if (!strcmp(r.result, "overlength"))
-        snprintf(d->err, sizeof d->err, "record of %" PRId64 " bytes is larger than the %u-byte buffer", r.block_len, want);
+        snprintf(d->err, sizeof d->err, "record of %" PRId64 " bytes is larger than the %u-byte buffer",
+                 r.block_len, want);
     else rd_fail_scsi(d, "READ", &r.r);
     d->pos_valid = 0;
     return "error";
@@ -1033,7 +1041,10 @@ static void *grow(void *p, size_t *cap, size_t need, size_t elem)
 
 static int hexval(int c)
 {
-    return (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
 }
 
 /* Returns NULL or an error message (static buffer). */
@@ -1055,7 +1066,11 @@ static const char *plan_load(const char *path, plan_t *p)
             if (sscanf(line, "LTFS %llu", &a) == 1 && a > 0 && a <= READ6_MAX) { p->ltfs = 1; p->rec = a; }
             else if (sscanf(line, "BRU %llu %llu", &a, &b) == 2 && a >= BRU_BLK && a % BRU_BLK == 0 && a <= READ6_MAX) {
                 p->rec = a; p->vol_first = b;
-            } else { snprintf(msg, sizeof msg, "plan line %d: expected 'LTFS <blocksize>' or 'BRU <bufsize> <first_block>'", ln); err = msg; }
+            } else {
+                snprintf(msg, sizeof msg,
+                         "plan line %d: expected 'LTFS <blocksize>' or 'BRU <bufsize> <first_block>'", ln);
+                err = msg;
+            }
             hdr = 1;
             continue;
         }
@@ -1067,21 +1082,28 @@ static const char *plan_load(const char *path, plan_t *p)
             }
             int fi = -1;
             if (id == last_file_id) fi = last_file;
-            else for (size_t i = 0; i < p->nf; i++) if (p->f[i].id == id) { fi = (int)i; break; }   /* rare: split file */
+            else {                                  /* rare: a split file */
+                for (size_t i = 0; i < p->nf; i++)
+                    if (p->f[i].id == id) { fi = (int)i; break; }
+            }
             if (fi < 0) {
                 if (!(p->f = grow(p->f, &p->cf, p->nf + 1, sizeof *p->f))) { err = "out of memory"; break; }
                 xfile_t *f = &p->f[p->nf]; memset(f, 0, sizeof *f);
                 f->id = id; f->file_len = fl;
                 fi = (int)p->nf++;
-            } else if (p->f[fi].file_len != fl) { snprintf(msg, sizeof msg, "plan line %d: file_len differs between extents", ln); err = msg; break; }
+            } else if (p->f[fi].file_len != fl) {
+                snprintf(msg, sizeof msg, "plan line %d: file_len differs between extents", ln);
+                err = msg;
+                break;
+            }
             last_file_id = id; last_file = fi;
             p->f[fi].next++;
             if (!(p->e = grow(p->e, &p->ce, p->ne + 1, sizeof *p->e))) { err = "out of memory"; break; }
             p->e[p->ne++] = (xext_t){ id, part, st, bo, bc, fo, fi };
         } else {
             long long id; int arch, cont; unsigned long long st; char hex[300] = "";
-            if (sscanf(line, "B %lld %d %llu %d %299s", &id, &arch, &st, &cont, hex) != 5 || arch < 0 || arch > 0xFFFFFF ||
-                (cont != 0 && cont != 1)) {
+            if (sscanf(line, "B %lld %d %llu %d %299s", &id, &arch, &st, &cont, hex) != 5 ||
+                arch < 0 || arch > 0xFFFFFF || (cont != 0 && cont != 1)) {
                 snprintf(msg, sizeof msg, "plan line %d: bad BRU line", ln); err = msg; break;
             }
             if (!(p->b = grow(p->b, &p->cb, p->nb + 1, sizeof *p->b))) { err = "out of memory"; break; }
@@ -1092,7 +1114,11 @@ static const char *plan_load(const char *path, plan_t *p)
                 if (hl % 2) { snprintf(msg, sizeof msg, "plan line %d: odd-length path hex", ln); err = msg; break; }
                 for (size_t i = 0; i < hl / 2 && i < 128; i++) {
                     int hi = hexval(hex[2 * i]), lo = hexval(hex[2 * i + 1]);
-                    if (hi < 0 || lo < 0) { snprintf(msg, sizeof msg, "plan line %d: bad path hex", ln); err = msg; break; }
+                    if (hi < 0 || lo < 0) {
+                        snprintf(msg, sizeof msg, "plan line %d: bad path hex", ln);
+                        err = msg;
+                        break;
+                    }
                     b->path[i] = (uint8_t)(hi << 4 | lo);
                     b->path_len = i + 1;
                 }
@@ -1111,7 +1137,7 @@ static const char *plan_load(const char *path, plan_t *p)
 typedef struct { int valid; uint32_t part; uint64_t blk, len; } cache_t;
 
 /* stage == NULL: verify only. Nothing is written to disk; holes and a short tail hash as zeros, and a file
-   whose extents run backwards (never written by LTO App) fails instead of being re-read from disk. */
+ * whose extents run backwards (never written by LTO App) fails instead of being re-read from disk. */
 static void ltfs_finish(plan_t *p, xfile_t *f, const char *stage, xstat_t *x)
 {
     if (f->done) return;
@@ -1121,7 +1147,8 @@ static void ltfs_finish(plan_t *p, xfile_t *f, const char *stage, xstat_t *x)
         if (!f->created) {            /* never written: a file with zero-length extents only */
             if (stage) {
                 int fd = stage_open(stage, f->id, 1);
-                if (fd < 0 || ftruncate(fd, (off_t)f->file_len) < 0) snprintf(f->err, sizeof f->err, "stage file: %s", strerror(errno));
+                if (fd < 0 || ftruncate(fd, (off_t)f->file_len) < 0)
+                    snprintf(f->err, sizeof f->err, "stage file: %s", strerror(errno));
                 if (fd >= 0) close(fd);
             }
             f->created = 1;
@@ -1129,7 +1156,8 @@ static void ltfs_finish(plan_t *p, xfile_t *f, const char *stage, xstat_t *x)
         }
         if (!f->err[0] && f->rehash) {
             if (!stage) snprintf(f->err, sizeof f->err, "extents out of order; cannot verify while streaming");
-            else if (stage_rehash(stage, f->id, hex, xxh) < 0) snprintf(f->err, sizeof f->err, "re-hash: %s", strerror(errno));
+            else if (stage_rehash(stage, f->id, hex, xxh) < 0)
+                snprintf(f->err, sizeof f->err, "re-hash: %s", strerror(errno));
         } else if (!f->err[0]) {
             if (f->md5_off < f->file_len) hash2_zeros(&f->h, f->file_len - f->md5_off);   /* sparse tail */
             hash2_final(&f->h, hex, xxh);
@@ -1159,7 +1187,11 @@ static int extract_ltfs(plan_t *p, const char *stage, rd_t *d, xstat_t *x, char 
         if (!f->created) {
             f->created = 1;
             hash2_init(&f->h);
-            if (fd >= 0 && ftruncate(fd, (off_t)f->file_len) < 0) { snprintf(f->err, sizeof f->err, "stage file: %s", strerror(errno)); close(fd); goto ext_done; }
+            if (fd >= 0 && ftruncate(fd, (off_t)f->file_len) < 0) {
+                snprintf(f->err, sizeof f->err, "stage file: %s", strerror(errno));
+                close(fd);
+                goto ext_done;
+            }
         }
         uint64_t blk = e->start, off = e->boff, need = e->bcount, foff = e->foff;
         while (need > 0) {
@@ -1173,7 +1205,11 @@ static int extract_ltfs(plan_t *p, const char *stage, rd_t *d, xstat_t *x, char 
                         if (g_sigcount) { if (fd >= 0) close(fd); return 1; }
                         snprintf(f->err, sizeof f->err, "%s", d->err);
                         c.valid = 0;
-                        if (++seek_fail >= 3) { snprintf(fatal, fatal_n, "positioning keeps failing: %s", d->err); if (fd >= 0) close(fd); return -1; }
+                        if (++seek_fail >= 3) {
+                            snprintf(fatal, fatal_n, "positioning keeps failing: %s", d->err);
+                            if (fd >= 0) close(fd);
+                            return -1;
+                        }
                         break;
                     }
                     seek_fail = 0;
@@ -1182,20 +1218,33 @@ static int extract_ltfs(plan_t *p, const char *stage, rd_t *d, xstat_t *x, char 
                 c.valid = 0;
                 if (strcmp(res, "data") != 0) {
                     if (!strcmp(res, "error")) snprintf(f->err, sizeof f->err, "%s", d->err);
-                    else snprintf(f->err, sizeof f->err, "unexpected %s at partition %d block %" PRIu64, res, e->part, blk);
+                    else snprintf(f->err, sizeof f->err, "unexpected %s at partition %d block %" PRIu64,
+                                  res, e->part, blk);
                     break;
                 }
                 c = (cache_t){ 1, (uint32_t)e->part, blk, n };
             }
-            if (off >= n) { snprintf(f->err, sizeof f->err, "extent offset %" PRIu64 " beyond %" PRIu64 "-byte record at block %" PRIu64, off, n, blk); break; }
+            if (off >= n) {
+                snprintf(f->err, sizeof f->err,
+                         "extent offset %" PRIu64 " beyond %" PRIu64 "-byte record at block %" PRIu64,
+                         off, n, blk);
+                break;
+            }
             uint64_t take = n - off < need ? n - off : need;
             if (fd >= 0 && write_at(fd, g_buf + off, (size_t)take, (off_t)foff) < 0) {
-                snprintf(fatal, fatal_n, "writing the restored file failed: %s", strerror(errno));   /* disk full: stop now */
+                /* disk full: stop now */
+                snprintf(fatal, fatal_n, "writing the restored file failed: %s", strerror(errno));
                 close(fd); stage_unlink(stage, f->id);
                 return -1;
             }
-            if (!f->rehash && foff > f->md5_off) { hash2_zeros(&f->h, foff - f->md5_off); f->md5_off = foff; }  /* a hole reads as zeros */
-            if (!f->rehash && f->md5_off == foff) { hash2_update(&f->h, g_buf + off, (size_t)take); f->md5_off += take; }
+            if (!f->rehash && foff > f->md5_off) {           /* a hole reads as zeros */
+                hash2_zeros(&f->h, foff - f->md5_off);
+                f->md5_off = foff;
+            }
+            if (!f->rehash && f->md5_off == foff) {
+                hash2_update(&f->h, g_buf + off, (size_t)take);
+                f->md5_off += take;
+            }
             else f->rehash = 1;
             f->written += take; x->written += take;
             foff += take; need -= take; off = 0; blk++;
@@ -1240,7 +1289,10 @@ static const char *brec_read(rd_t *d, brec_t *r)
     r->valid = 0;
     if (strcmp(res, "data") != 0) return res;
     r->nblk = n / BRU_BLK;
-    if (!r->nblk || !brec_first(r->nblk, &r->first)) { snprintf(d->err, sizeof d->err, "record without BRU block headers"); return "junk"; }
+    if (!r->nblk || !brec_first(r->nblk, &r->first)) {
+        snprintf(d->err, sizeof d->err, "record without BRU block headers");
+        return "junk";
+    }
     r->valid = 1; r->cur = 0;
     return "data";
 }
@@ -1259,7 +1311,8 @@ static int bru_seek(plan_t *p, rd_t *d, brec_t *r, barch_t *a, int arch, uint64_
             a->base_rec = d->blk;
             const char *res = brec_read(d, r);
             if (strcmp(res, "data") != 0) {
-                if (strcmp(res, "error") != 0 && strcmp(res, "junk") != 0) snprintf(d->err, sizeof d->err, "archive %d: %s right after its filemark", arch, res);
+                if (strcmp(res, "error") != 0 && strcmp(res, "junk") != 0)
+                    snprintf(d->err, sizeof d->err, "archive %d: %s right after its filemark", arch, res);
                 return -1;
             }
             a->base_blk = r->first;
@@ -1267,7 +1320,11 @@ static int bru_seek(plan_t *p, rd_t *d, brec_t *r, barch_t *a, int arch, uint64_
         a->arch = arch;
     }
     if (r->valid && target >= r->first && target < r->first + r->nblk) { r->cur = target - r->first; return 0; }
-    if (target < a->base_blk) { snprintf(d->err, sizeof d->err, "block %" PRIu64 " is before this tape's first block %" PRIu64, target, a->base_blk); return -1; }
+    if (target < a->base_blk) {
+        snprintf(d->err, sizeof d->err, "block %" PRIu64 " is before this tape's first block %" PRIu64,
+                 target, a->base_blk);
+        return -1;
+    }
 
     uint64_t est = a->base_rec + (target - a->base_blk) / bpr;
     for (int tries = 0; tries < 3; tries++) {           /* first try + up to 2 corrections */
@@ -1275,7 +1332,10 @@ static int bru_seek(plan_t *p, rd_t *d, brec_t *r, barch_t *a, int arch, uint64_
         if (rd_seek(d, -1, est, p->rec) < 0) return -1;
         const char *res = brec_read(d, r);
         if (!strcmp(res, "error")) return -1;
-        if (strcmp(res, "data") != 0 && strcmp(res, "junk") != 0) { snprintf(d->err, sizeof d->err, "%s while seeking block %" PRIu64, res, target); return -1; }
+        if (strcmp(res, "data") != 0 && strcmp(res, "junk") != 0) {
+            snprintf(d->err, sizeof d->err, "%s while seeking block %" PRIu64, res, target);
+            return -1;
+        }
         if (r->valid && target >= r->first && target < r->first + r->nblk) { r->cur = target - r->first; return 0; }
         if (!r->valid) { est++; continue; }
         int64_t delta = ((int64_t)target - (int64_t)r->first);
@@ -1291,7 +1351,8 @@ static int bru_seek(plan_t *p, rd_t *d, brec_t *r, barch_t *a, int arch, uint64_
         if (strcmp(res, "data") != 0) break;
         if (target >= r->first && target < r->first + r->nblk) { r->cur = target - r->first; return 0; }
     }
-    snprintf(d->err, sizeof d->err, "could not find BRU block %" PRIu64 " (landed at %" PRIu64 ")", target, r->valid ? r->first : 0);
+    snprintf(d->err, sizeof d->err, "could not find BRU block %" PRIu64 " (landed at %" PRIu64 ")",
+             target, r->valid ? r->first : 0);
     return -1;
 }
 
@@ -1332,7 +1393,7 @@ static int extract_bru(plan_t *p, const char *stage, rd_t *d, xstat_t *x, char *
             const uint8_t *b = g_buf + r.cur * BRU_BLK;
             uint64_t blk = 0, seq = 0, len = 0;
             /* A file continued from an earlier tape may resume on an xattr/ACL block (6789)
-               before its data blocks (3456): accept either, and never write a 6789 payload. */
+             * before its data blocks (3456): accept either, and never write a 6789 payload. */
             const char *want = f->continued ? "3456" : "2345";
             int xattr_start = f->continued && !memcmp(b + 0xB0, "6789", 4);
             if ((memcmp(b + 0xB0, want, 4) != 0 && !xattr_start) || !bru_hex(b + 0x88, 8, &blk) || blk != f->start) {
@@ -1340,13 +1401,22 @@ static int extract_bru(plan_t *p, const char *stage, rd_t *d, xstat_t *x, char *
                          f->continued ? "3456 or 6789" : want, (const char *)(b + 0xB0));
                 goto done;
             }
-            if (!bru_path_ok(f, b)) { snprintf(err, sizeof err, "path at block %" PRIu64 " does not match the catalog", blk); goto done; }
+            if (!bru_path_ok(f, b)) {
+                snprintf(err, sizeof err, "path at block %" PRIu64 " does not match the catalog", blk);
+                goto done;
+            }
             seq = bru_hexd(b + 0xC4, 8);
             len = xattr_start ? 0 : bru_hexd(b + 0xDC, 4);
             if (!f->continued) expected = (int64_t)((bru_hexd(b + 0x278, 8) << 32) | bru_hexd(b + 0x1B8, 8));
             uint64_t poff = f->continued ? 0x100 : 0x400, pmax = BRU_BLK - poff;
-            if (len > pmax) { snprintf(err, sizeof err, "bad data length %" PRIu64 " at block %" PRIu64, len, blk); goto done; }
-            if ((fd = stage_open(stage, f->id, 1)) < 0) { snprintf(err, sizeof err, "stage file: %s", strerror(errno)); goto done; }
+            if (len > pmax) {
+                snprintf(err, sizeof err, "bad data length %" PRIu64 " at block %" PRIu64, len, blk);
+                goto done;
+            }
+            if ((fd = stage_open(stage, f->id, 1)) < 0) {
+                snprintf(err, sizeof err, "stage file: %s", strerror(errno));
+                goto done;
+            }
             if (len && write_at(fd, b + poff, (size_t)len, 0) < 0) goto write_fail;
             hash2_update(&md5, b + poff, (size_t)len);
             written = len; x->written += len;
@@ -1362,17 +1432,27 @@ static int extract_bru(plan_t *p, const char *stage, rd_t *d, xstat_t *x, char *
                 }
                 b = g_buf + r.cur * BRU_BLK;
                 if (!bru_known(b)) { end = "padding"; break; }
-                if (!memcmp(b + 0xB0, "1234", 4) || !memcmp(b + 0xB0, "2345", 4) || !memcmp(b + 0xB0, "4567", 4)) { end = "next_header"; break; }
-                if (bru_hexd(b + 0xC4, 8) != seq) { end = "next_file"; break; }
-                if (!bru_hex(b + 0x88, 8, &blk) || blk != expect) {
-                    snprintf(err, sizeof err, "block numbering jumps from %" PRIu64 " to %" PRIu64 "; data missing", expect - 1, blk);
+                if (!memcmp(b + 0xB0, "1234", 4) || !memcmp(b + 0xB0, "2345", 4) || !memcmp(b + 0xB0, "4567", 4)) {
+                    end = "next_header";
                     break;
                 }
-                if (!bru_path_ok(f, b)) { snprintf(err, sizeof err, "path at block %" PRIu64 " does not match the catalog", blk); break; }
+                if (bru_hexd(b + 0xC4, 8) != seq) { end = "next_file"; break; }
+                if (!bru_hex(b + 0x88, 8, &blk) || blk != expect) {
+                    snprintf(err, sizeof err, "block numbering jumps from %" PRIu64 " to %" PRIu64 "; data missing",
+                             expect - 1, blk);
+                    break;
+                }
+                if (!bru_path_ok(f, b)) {
+                    snprintf(err, sizeof err, "path at block %" PRIu64 " does not match the catalog", blk);
+                    break;
+                }
                 expect++;
                 if (!memcmp(b + 0xB0, "6789", 4)) continue;            /* xattr/ACL block */
                 len = bru_hexd(b + 0xDC, 4);
-                if (len > 0x700) { snprintf(err, sizeof err, "bad data length %" PRIu64 " at block %" PRIu64, len, blk); break; }
+                if (len > 0x700) {
+                    snprintf(err, sizeof err, "bad data length %" PRIu64 " at block %" PRIu64, len, blk);
+                    break;
+                }
                 if (len && write_at(fd, b + 0x100, (size_t)len, (off_t)written) < 0) goto write_fail;
                 hash2_update(&md5, b + 0x100, (size_t)len);
                 written += len; x->written += len;
@@ -1382,7 +1462,7 @@ static int extract_bru(plan_t *p, const char *stage, rd_t *d, xstat_t *x, char *
         if (!err[0]) {
             int tape_end = !strcmp(end, "filemark") || !strcmp(end, "eod") || !strcmp(end, "eom");
             /* A header size can be 0 for a file with data (seen on real tapes), so a size
-               difference is reported (expected_size) and judged by the caller, not failed here. */
+             * difference is reported (expected_size) and judged by the caller, not failed here. */
             truncated = tape_end && (f->continued || expected <= 0 || written < (uint64_t)expected);
         }
         goto done;
@@ -1531,7 +1611,10 @@ int main(int argc, char **argv)
     if (devidx < 0) { usage_json("--device-index must be >= 0"); return 2; }
     if (!strcmp(sub, "mam") && partition < 0) partition = 0;
     if (!strcmp(sub, "mam") && partition > 1) { usage_json("--partition must be 0 or 1"); return 2; }
-    if (!strcmp(sub, "locate") && (block < 0 || partition > 255)) { usage_json("locate needs --block B (>=0), --partition 0..255"); return 2; }
+    if (!strcmp(sub, "locate") && (block < 0 || partition > 255)) {
+        usage_json("locate needs --block B (>=0), --partition 0..255");
+        return 2;
+    }
     if (!strcmp(sub, "space-fm") && (!have_count || count < -8388608 || count > 8388607)) {
         usage_json("space-fm needs --count N (signed 24-bit)"); return 2;
     }

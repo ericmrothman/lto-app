@@ -1,7 +1,8 @@
 /*
- * lto_scsi.h — the SCSI layer of lto_read.c. Static functions, included once. Holds the device open/release (SCSITaskLib user client), scsi_once / scsi_exec, sense
- * parsing, the JSON writer, big-endian helpers, READ POSITION, the TEST UNIT READY wait, MAM / MODE
- * SENSE / LOG SENSE 0x31 helpers, the sleep assertion, MD5 and XXH64 (seed 0).
+ * lto_scsi.h — the SCSI layer of lto_read.c. Static functions, included once. Holds the device
+ * open/release (SCSITaskLib user client), scsi_once / scsi_exec, sense parsing, the JSON writer,
+ * big-endian helpers, READ POSITION, the TEST UNIT READY wait, MAM / MODE SENSE / LOG SENSE 0x31
+ * helpers, the sleep assertion, MD5 and XXH64 (seed 0).
  *
  * Read-only by construction: scsi_exec() is the only caller of scsi_once(), the only place a CDB reaches
  * the drive, and it refuses (and aborts the process on) any CDB outside the opcode allowlist, including
@@ -346,7 +347,7 @@ static int sense_is(const scsi_result *r, int key, int asc, int ascq)
 #include "lto_sim.h"
 
 /* The reader's whole vocabulary. Everything else (WRITE, WRITE FILEMARKS, FORMAT, ERASE, MODE SELECT,
-   WRITE ATTRIBUTE, LOG SELECT, LOAD, ...) never reaches the drive from bin/lto_read. */
+ * WRITE ATTRIBUTE, LOG SELECT, LOAD, ...) never reaches the drive from bin/lto_read. */
 static const uint8_t READER_OPCODES[] = { 0x00, 0x01, 0x08, 0x11, 0x12, 0x1A, 0x1B, 0x34, 0x4D, 0x5A, 0x8C, 0x92 };
 
 static int cdb_allowed(const uint8_t *cdb, int len)
@@ -534,7 +535,11 @@ static int open_device(int index)
     }
     g_service = find_tape("IOSCSIMultipathedLogicalUnit", index);
     if (!g_service) g_service = find_tape("IOSCSIPeripheralDeviceNub", index);
-    if (!g_service) { g_open_err = "no SCSI device with Peripheral Device Type 1 found"; g_open_kr = kIOReturnNotFound; return 0; }
+    if (!g_service) {
+        g_open_err = "no SCSI device with Peripheral Device Type 1 found";
+        g_open_kr = kIOReturnNotFound;
+        return 0;
+    }
 
     reg_string(g_service, "Vendor Identification", g_vendor, sizeof g_vendor);
     reg_string(g_service, "Product Identification", g_product, sizeof g_product);
@@ -544,11 +549,19 @@ static int open_device(int index)
     SInt32 score = 0;
     g_open_kr = IOCreatePlugInInterfaceForService(g_service, kIOSCSITaskDeviceUserClientTypeID,
                                                   kIOCFPlugInInterfaceID, &g_plugin, &score);
-    if (g_open_kr != kIOReturnSuccess || !g_plugin) { g_open_err = "IOCreatePlugInInterfaceForService failed"; return 0; }
+    if (g_open_kr != kIOReturnSuccess || !g_plugin) {
+        g_open_err = "IOCreatePlugInInterfaceForService failed";
+        return 0;
+    }
 
     HRESULT hr = (*g_plugin)->QueryInterface(g_plugin, CFUUIDGetUUIDBytes(kIOSCSITaskDeviceInterfaceID),
                                              (LPVOID *)&g_dev);
-    if (hr != S_OK || !g_dev) { g_dev = NULL; g_open_kr = (IOReturn)hr; g_open_err = "QueryInterface(SCSITaskDeviceInterface) failed"; return 0; }
+    if (hr != S_OK || !g_dev) {
+        g_dev = NULL;
+        g_open_kr = (IOReturn)hr;
+        g_open_err = "QueryInterface(SCSITaskDeviceInterface) failed";
+        return 0;
+    }
 
     g_open_kr = (*g_dev)->AddCallbackDispatcherToRunLoop(g_dev, CFRunLoopGetCurrent());
     if (g_open_kr != kIOReturnSuccess) { g_open_err = "AddCallbackDispatcherToRunLoop failed"; return 0; }
@@ -556,8 +569,10 @@ static int open_device(int index)
 
     g_open_kr = (*g_dev)->ObtainExclusiveAccess(g_dev);
     if (g_open_kr != kIOReturnSuccess) {
-        g_open_err = (g_open_kr == kIOReturnBusy) ? "ObtainExclusiveAccess: device busy"
-                   : (g_open_kr == kIOReturnExclusiveAccess) ? "ObtainExclusiveAccess: another client holds exclusive access"
+        g_open_err = (g_open_kr == kIOReturnBusy)
+                   ? "ObtainExclusiveAccess: device busy"
+                   : (g_open_kr == kIOReturnExclusiveAccess)
+                   ? "ObtainExclusiveAccess: another client holds exclusive access"
                    : "ObtainExclusiveAccess failed";
         return 0;
     }
@@ -774,7 +789,8 @@ static IOPMAssertionID g_pm_assert = kIOPMNullAssertionID;
 static void hold_sleep_assertion(CFStringRef why)
 {
     if (!g_sim && g_pm_assert == kIOPMNullAssertionID)
-        IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep, kIOPMAssertionLevelOn, why, &g_pm_assert);
+        IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep, kIOPMAssertionLevelOn,
+        why, &g_pm_assert);
 }
 
 static void release_sleep_assertion(void)
@@ -791,7 +807,12 @@ typedef CC_MD5_CTX md5_ctx;
 static void md5_init(md5_ctx *c) { CC_MD5_Init(c); }
 static void md5_update(md5_ctx *c, const void *p, size_t n)
 {
-    while (n) { CC_LONG k = n > 0x40000000u ? 0x40000000u : (CC_LONG)n; CC_MD5_Update(c, p, k); p = (const uint8_t *)p + k; n -= k; }
+    while (n) {                     /* CC_LONG is 32 bits: feed at most 1 GiB per call */
+        CC_LONG k = n > 0x40000000u ? 0x40000000u : (CC_LONG)n;
+        CC_MD5_Update(c, p, k);
+        p = (const uint8_t *)p + k;
+        n -= k;
+    }
 }
 static void md5_final(md5_ctx *c, char hex[33])
 {
@@ -812,7 +833,11 @@ typedef struct { uint64_t total, v[4]; uint8_t mem[32]; uint32_t memsize; } xxh6
 static uint64_t xxh_rotl(uint64_t x, int r) { return (x << r) | (x >> (64 - r)); }
 static uint64_t xxh_rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }   /* little-endian hosts */
 static uint32_t xxh_rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
-static uint64_t xxh_round(uint64_t acc, uint64_t in) { acc += in * XXH_P2; acc = xxh_rotl(acc, 31); return acc * XXH_P1; }
+static uint64_t xxh_round(uint64_t acc, uint64_t in)
+{
+    acc += in * XXH_P2;
+    return xxh_rotl(acc, 31) * XXH_P1;
+}
 static uint64_t xxh_merge(uint64_t acc, uint64_t v) { acc ^= xxh_round(0, v); return acc * XXH_P1 + XXH_P4; }
 
 static void xxh64_init(xxh64_ctx *s)
