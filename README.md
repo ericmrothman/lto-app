@@ -1,27 +1,33 @@
 # LTO App
 
-Catalog and restore **LTFS** and legacy **BRU PE** LTO tapes natively on Apple silicon and Intel
-Macs. Put a tape in the drive and the catalog records what is on it: the cartridge's identity and
-health, and every file and folder with its size, date and checksums. Search and browse every tape
-without one loaded, then restore files, folders or whole tapes, verified against the tape's own
-checksums.
+If you have a shelf of LTO tapes from old shoots or backups, getting files off them on a modern Mac
+has gotten harder than it should be. Tolis Group's **BRU PE** was discontinued before Apple silicon
+existed, and macOS **LTFS** tools rely on FUSE and kernel-extension setups that routinely break
+across OS updates.
+
+**LTO App** talks straight to your tape drive through macOS IOKit, with no LTFS, macFUSE, or BRU
+install required. Feed your cartridges in one by one to build a local catalog you can search in
+milliseconds with the drive turned off. When you need a project back, queue the files or folders
+you want, load the cartridge it asks for, and restore them to disk, verified against the tape's MD5
+or XXH64 checksums on LTFS and checked block by block on BRU.
 
 ## Why it is safe on irreplaceable tapes
 
-LTO App never sends a command that writes to a tape.
+LTO App cannot write to, format, or erase a tape.
 
-- **There is no tape-writing code in this repository.** Nothing here can write, format or erase a
-  tape.
-- **Only 12 drive commands are allowed.** Every command goes through one function in
-  `bin/lto_read`. It checks a compiled-in allowlist of 12 read-only SCSI opcodes (TEST UNIT
-  READY, REWIND, READ, SPACE, INQUIRY, MODE SENSE, LOAD/UNLOAD, READ POSITION, LOG SENSE, READ
-  ATTRIBUTE, LOCATE). Anything else aborts the program before it reaches the drive, and so does
-  LOAD (only unload is allowed).
-- **Every build proves it.** `make check-readonly` runs on every app build. It runs all 256
-  possible opcodes through that check. It also confirms that the one IOKit call that executes a
-  command can only be reached through the allowlist, and that no build switch can turn it off.
+- **No tape-writing code exists in this repository.** There is no writer, formatter, or build flag
+  to enable one.
+- **A 12-command hardware allowlist.** Every drive command passes through one gate in
+  `bin/lto_read` (`cdb_allowed` in `src/lto_scsi.h`). It permits only 12 read and positioning SCSI
+  opcodes: `TEST UNIT READY`, `REWIND`, `READ(6)`, `SPACE(6)`, `INQUIRY`, `MODE SENSE(6)`,
+  `MODE SENSE(10)`, `LOAD/UNLOAD` (eject only; the load bit is refused), `READ POSITION`,
+  `LOG SENSE`, `READ ATTRIBUTE`, and `LOCATE(16)`. Any other opcode aborts the process before it
+  ever reaches the drive.
+- **Proven on every build.** `make check-readonly` runs automatically whenever the app builds. It
+  tests all 256 possible SCSI opcodes against that gate, verifies that macOS's `ExecuteTaskSync`
+  call can only be reached through it, and confirms that no compile-time switch can turn it off.
 
-A restore writes files to your Mac's disk, never to the tape.
+Restores write only into a new dated folder on your Mac's disk, never to the tape.
 
 ## Install
 
@@ -31,163 +37,178 @@ cd lto-app
 ./install.sh
 ```
 
-`install.sh` builds the app from source, installs it in `/Applications` (or `~/Applications` if
-you cannot write there, never with sudo) and opens it. The build takes a few seconds.
+`install.sh` compiles the app from source in about five seconds, places `LTO App.app` in
+`/Applications` (or `~/Applications` if your account cannot write there, never using `sudo`), and
+opens it.
 
-Because the app is built on your Mac, macOS does not quarantine it. Gatekeeper's "unidentified
-developer" warning never appears and no notarization is needed. There is nothing else to
-install: the build uses only Apple's Command Line Tools (`clang`, `swiftc`, `make` and the
-system `python3`), with no Homebrew, pip or npm. If the Command Line Tools are missing,
-`install.sh` opens Apple's installer; run it again once that finishes.
+Because the app compiles right on your Mac, macOS does not mark it as a quarantined web download,
+so Gatekeeper's "unidentified developer" warning never appears. The build uses only Apple's Command
+Line Tools (`clang`, `swiftc`, `make`, and the system `python3`), with no Homebrew, pip, or npm. If
+the Command Line Tools aren't installed yet, `install.sh` opens Apple's installer; run
+`./install.sh` again once it finishes.
 
-To update, `git pull` and run `./install.sh` again. Your catalogs live outside the app, so
+To update later, run `git pull` and `./install.sh`. Your catalogs live outside the app bundle, so
 reinstalling never touches them.
 
 ### Requirements
 
-- macOS 12 or later, Apple silicon or Intel.
-- An LTO drive that macOS can see. LTO App uses the first SCSI device with Peripheral Device Type 1
-  (sequential access) through IOKit. It has been tested with an HP Ultrium 5 (LTO-5) SAS drive on
-  an ATTO ExpressSAS HBA in a Thunderbolt chassis. Other drives that macOS exposes the same way
-  should work. A SAS drive needs the HBA vendor's macOS driver.
-- LTO App takes exclusive access to the drive. Quit other tape software (LTFS, BRU, YoYotta)
-  first; the app tells you when something else holds the drive.
+- **macOS 12 or later**, Apple silicon or Intel.
+- **An LTO drive visible to macOS**, typically a SAS or Fibre Channel deck connected through a
+  Thunderbolt HBA (ATTO, Promise, and similar). You only need your HBA vendor's macOS driver so the
+  OS can see the deck, **not** LTFS, macFUSE, or BRU. Under the hood, LTO App opens the first
+  sequential-access SCSI device (`Peripheral Device Type 1`) macOS reports through IOKit. Tested on
+  an HP Ultrium 5 (LTO-5) SAS drive over an ATTO ExpressSAS HBA in a Thunderbolt chassis.
+- **Exclusive drive access.** Quit other tape software (LTFS, BRU, YoYotta, Canister) before
+  scanning or restoring. If another program is holding the drive, LTO App tells you right away.
 
-## Using it
+## What tapes it reads
 
-The window has **Scan** and **Restore** on top and the **Tape shelf** and **All files** below.
+| Tape format | Cataloging | Restore | Verification & format limits |
+| :--- | :--- | :--- | :--- |
+| **LTFS** | Seconds (reads index only) | Files, folders, or full tape | Verified against MD5 (`com.yoyotta.ch.md5`) or XXH64 (`ltfs.hash.xxhash64sum`). Symbolic links are cataloged in the file tree but skipped during restore. |
+| **BRU PE** (uncompressed) | Seconds for header; ~1–3 hr deep scan on LTO-5 for full file list | Files, folders, full tape, and multi-tape spanned sets | Verified block by block (block numbers, file sequence, and path). BRU's header format caps paths at 128 bytes; longer paths are cut short on tape and flagged in the catalog. |
+| **BRU PE** (`-Z` compressed) | Header and deep-scan file list | Not supported (requires BRU) | Flagged from the archive header's recorded command line. |
+| **`tar` / encrypted** | Identified during scan | Not supported | Reports what kind of tape is in the drive rather than failing mysteriously. |
 
-- **Scan tape** catalogs the tape in the drive (tick **Deep scan BRU** to read BRU tapes in full).
-  **Start conveyor** keeps going: insert a tape and it scans, ejects and chimes, then waits for
-  the next one.
-- **Search** finds any part of a file or folder name on every tape (3 characters minimum).
-- **All files** lists or browses every tape at once, with folders merged across tapes, and
-  exports CSV.
-- The tape shelf keeps your own barcode, label and notes for each tape, in an order you set by
-  dragging. Renaming a tape here never changes the tape itself.
-- **Restore** copies the selected files, folders or tapes into a new dated folder.
+### LTFS tapes
 
-**File > Open in Browser** opens the same page in your web browser.
+Every LTO cartridge carries a tiny contactless memory chip inside its shell. When you scan an LTFS
+tape, LTO App reads the volume coherency pointer from that chip first, seeks straight to the newest
+XML index, and catalogs the cartridge in seconds without winding through your media files. If a
+tape lost power before closing cleanly, the scan walks backward from the end of the data partition
+to recover the last complete index it can find, skips any index cut off mid-write, and tells you
+which generation it recovered.
 
-## Catalogs
+During a restore, LTO App reads only the cartridge currently in the drive, sorted into physical
+tape order so the deck streams forward in one pass. Each file is hashed as it comes off tape and
+checked against its recorded MD5 (or XXH64 if no MD5 was stored), with any mismatch reported
+explicitly.
 
-A catalog is a folder holding `catalog.db` and, after the first scan, `indexes/`. The first time
-you open the app, it offers to create a new catalog or open an existing one. You can keep several
-(one per client, say) and switch between them from the **Catalog** menu:
+### BRU PE tapes
 
-- **New catalog…** creates a folder with an empty catalog.
-- **Open catalog…** opens any catalog `.db`. A file named `Archive.db` keeps its indexes in
-  `Archive indexes/` beside it. A catalog on a locked file or a read-only volume opens read-only:
-  search, browse, CSV export and restore still work.
-- **Export copy…** writes a copy to share: a single browse-only `.db`, or the full folder with
-  the tape indexes, which can also restore.
+BRU tapes store no central directory; files sit end to end across the tape. A quick scan reads
+block 0 (volume label, write date, host machine, and original `bru` command line) and marks the
+cartridge as needing a deep scan. Tick **Deep scan BRU** before scanning (or run
+`./lto_catalog.py deepscan`) to stream the whole cartridge and catalog every archive and file.
 
-Keep catalogs out of iCloud Drive, Dropbox and network volumes, where sync can corrupt a database
-in use. The app warns when one is there.
+Multi-tape spanned BRU sets link together automatically. A continuation cartridge borrows its title
+from the set's first tape as `Label (vol 2)`. When a large file splits across two cartridges, LTO
+App restores `name.part1-of-2` from the first tape and `name.part2-of-2` from the next, writing a
+`JOIN.txt` beside them with the exact `cat` command to stitch the parts back together. (If you
+restore from a continuation cartridge whose first volume is not in your catalog, the original
+command line isn't known upfront, so `-Z` compression cannot be ruled out in advance, though every
+block header is still verified.)
 
-## LTFS tapes
+### A/B mirror tapes
 
-A scan reads the cartridge memory, the LTFS label and the newest index; it never reads file
-data. It finds the index from the volume coherency information in cartridge memory. If a tape was
-not closed cleanly, the scan walks the data partition back to the last complete index it can
-find, skips an index cut off mid-write, and tells you which generation it cataloged.
+Post houses often write two identical cartridges (an A and B copy) for the same job. When a scanned
+tape holds the exact same files as one already in your catalog (matching paths, sizes, and
+modification times while ignoring macOS volume litter like `.DS_Store`, AppleDouble `._` files,
+`Icon\r`, `.Spotlight-V100`, `.Trashes`, and `.fseventsd`), LTO App records the second cartridge's
+serial and health as a **mirror** without duplicating millions of file rows. Either cartridge can
+fulfill a restore; if the primary tape recorded Finder litter that the mirror lacks, those litter
+files are quietly skipped rather than counted as missing.
 
-A restore reads only the cartridge in the drive, in tape order. It hashes every file as it reads
-it and compares the result with the MD5 in the tape's index (`com.yoyotta.ch.md5`). A file that
-has only an XXH64 (`ltfs.hash.xxhash64sum`) is checked against that instead. Mismatches are
-reported. Nothing is overwritten: a name clash gets a ` (2)` suffix.
+## How a session works
 
-## BRU PE tapes
+1. **Feed the stack.** Click **Scan tape** for one cartridge (with **Deep scan BRU** checked for
+   BRU archives), or click **Start conveyor** to work through a stack hands-free: each time you
+   slide a tape in, LTO App catalogs it, ejects it, plays a chime, and waits for the next one.
+2. **Search and organize offline.** Once cataloged, your tapes are searchable with the drive
+   powered down. Type 3 or more characters to match any part of a file or folder path across every
+   tape. Browse merged folder trees across all cartridges in **All files** (and export CSVs), or
+   drag tapes into custom order on the **Tape shelf** and add your own barcode, label, and notes.
+   Those edits live only in your catalog and never touch the tape.
+3. **Pull and restore.** Queue individual files, folders, or entire tapes into the **Restore** tab.
+   LTO App tells you which cartridges you'll need, restores each loaded tape into a fresh dated
+   folder, and adds a ` (2)` suffix if two restored items share a name so nothing on disk is ever
+   overwritten.
 
-BRU tapes have no index. A scan reads the BRU volume header (label, write time, host and command
-line) and marks the tape as needing a deep scan. Tick **Deep scan BRU** before scanning (or run
-`lto_catalog.py deepscan`) to read the whole tape and list every archive and file. On LTO-5 that
-takes one to three hours.
+**File > Open in Browser** opens the same live interface in your default web browser.
 
-Multi-tape BRU sets are recognized. A continuation volume borrows its name from the set's first
-tape, as `Label (vol 2)`. A file split across two tapes is restored in parts: `name.part1-of-2`
-from one tape and `name.part2-of-2` from the next. A `JOIN.txt` beside them gives the `cat`
-command that joins them.
+### Managing and sharing catalogs
 
-BRU keeps no checksums, so restored BRU files are checked block by block (block numbers, file
-sequence and path) rather than against a hash.
+A catalog is a regular folder holding `catalog.db` and, after your first scan, `indexes/`. On first
+launch LTO App offers to create a new catalog or open an existing one, and you can keep separate
+catalogs (one per client or show, say) from the **Catalog** menu:
 
-## Mirror tapes
+- **New catalog…** creates a folder with a fresh empty database.
+- **Open catalog…** opens any `.db` catalog. A standalone file named `Archive.db` keeps its saved
+  tape indexes beside it in `Archive indexes/`. If the file is locked or sits on a read-only drive,
+  it opens in read-only mode: search, folder browsing, CSV export, and restores all still work.
+- **Export copy…** saves a clean copy to hand off to a collaborator: either a single browse-only
+  `.db` file, or a full folder including `indexes/` so they can run restores too.
 
-A tape that holds exactly the same files as a tape already in the catalog (an A/B copy) is
-cataloged as its mirror. "The same files" means the same paths, sizes and modification times.
-Finder and volume litter is ignored (`.DS_Store`, AppleDouble `._` files, `Icon\r`,
-`.Spotlight-V100`, `.Trashes`, `.fseventsd` and so on). A mirror keeps its own cartridge data, but
-its files are not stored twice. Either cartridge restores the files. Litter that the primary
-holds and the mirror does not is skipped, not failed.
+Keep working catalogs on a local disk rather than inside iCloud Drive, Dropbox, or network shares,
+where background sync can corrupt an active SQLite database. The app warns you if a catalog sits in
+a synced or network folder.
 
 ## Command line
 
-The same catalog from Terminal. Commands use the catalog open in the app; `--db` (or the
-`LTO_CATALOG_DB` environment variable) names another.
+Every catalog and restore operation also runs from Terminal. By default the CLI uses whichever
+catalog is currently open in LTO App; pass `--db` (or set `LTO_CATALOG_DB`) to target another.
 
 ```sh
-make                                          # build bin/lto_read (install.sh does this for you)
-./lto_catalog.py scan --box "Shelf 3"         # catalog the tape in the drive
-./lto_catalog.py watch --eject                # conveyor: scan each tape you insert
-./lto_catalog.py deepscan                     # read a whole BRU tape
-./lto_catalog.py tapes                        # list cataloged tapes
-./lto_catalog.py show LTO01A                  # one tape: health, contents, top folders
-./lto_catalog.py search "Clip #7" --tape LTO01A
+make                                          # build bin/lto_read (install.sh already runs this)
+./lto_catalog.py scan --notes "Client master" # catalog the tape in the drive
+./lto_catalog.py watch --eject                # conveyor mode: scan and eject each tape you insert
+./lto_catalog.py deepscan --eject             # read an entire BRU tape and catalog every file
+./lto_catalog.py tapes                        # list all cataloged tapes
+./lto_catalog.py show LTO01A                  # health, usage, and top-level folders for one tape
+./lto_catalog.py search "Clip_007" --tape LTO01A
 ./lto_catalog.py restore LTO01A --path /Projects/Film --dest ~/Desktop/Restores
 ./lto_catalog.py restore LTO01B --all --dest ~/Desktop/Restores
-./lto_catalog.py remove LTO01A                # take a tape out of the catalog (asks first)
+./lto_catalog.py remove LTO01A                # remove a tape from the catalog (prompts first)
 ./lto_catalog.py --db ~/Tapes/Archive/catalog.db tapes
 ```
 
-A tape is named by barcode, label or cartridge serial. One program at a time uses the drive. The
-app, the CLI and the browser server share a lock in
-`~/Library/Application Support/LTO Catalog/`, which also holds `settings.json`.
+You can refer to any tape by its barcode, label, or cartridge serial. Only one process talks to the
+tape drive at a time: the app, CLI, and web server coordinate through a shared lock in
+`~/Library/Application Support/LTO Catalog/` (which also holds `settings.json`).
 
 ## Architecture
 
 ```
-src/lto_read.c   bin/lto_read: one SCSI operation per run, one JSON object on stdout. Long reads
+src/lto_read.c   bin/lto_read: one SCSI operation per process, emitting JSON on stdout. Long reads
                  (bru-scan, extract) stream progress and stop cleanly after the read in flight.
-src/lto_scsi.h   the SCSI layer: IOKit, the opcode allowlist, sense data, JSON, MD5 and XXH64
-src/lto_sim.h    a read-only tape drive simulator at the SCSI command level (LTO_SIM_TAPE=<folder>)
-lto/             the library (Python 3.9 standard library only): scan, LTFS index parsing, BRU
-                 deep scan, restore planning and verification, the SQLite catalog and search
-lto_catalog.py   the command line
-lto_web.py       the local server on 127.0.0.1:8765: one worker thread owns the drive, and the
-                 page gets live state over server-sent events
-web/             index.html, app.js and style.css, with no build step; Hanken Grotesk font (OFL)
-macos/           LTO App.app: a WKWebView window with native panels and menus, and the icon
-tests/           sim_suite.py: LTFS and BRU tapes built in Python and run through the simulator
-                 (no drive needed); ui_webkit.py: the page in headless WebKit (needs Playwright)
+src/lto_scsi.h   the IOKit SCSI layer, 12-opcode allowlist, sense decoding, JSON, MD5, and XXH64
+src/lto_sim.h    a read-only SCSI tape drive simulator (set LTO_SIM_TAPE=<folder>)
+lto/             Python 3.9 standard-library package: scan orchestration, LTFS XML parser, BRU
+                 deep-scan parser, restore planner/verifier, and SQLite catalog + trigram FTS5
+lto_catalog.py   command-line interface
+lto_web.py       local HTTP server on 127.0.0.1:8765: one worker thread owns the drive and streams
+                 live state to the UI over Server-Sent Events
+web/             index.html, app.js, and style.css (no bundler or build step); Hanken Grotesk (OFL)
+macos/           LTO App.app: native WKWebView shell, menus, file panels, and generated app icon
+tests/           sim_suite.py: builds synthetic LTFS and BRU tapes in Python and tests end-to-end
+                 through the SCSI simulator; ui_webkit.py: headless WebKit UI suite (Playwright)
 ```
 
-The catalog is SQLite (WAL) with a trigram full-text index over paths. `indexes/` keeps what
-each scan read from tape: the LTFS index XML, the cartridge memory dump, BRU block 0 and the BRU
-deep-scan file lists. Restores plan their reads from these files. The database stores their
-paths relative to the catalog folder, so you can move or rename the folder.
+The catalog runs on SQLite in WAL mode with an external-content trigram FTS5 index over paths.
+`indexes/` preserves the raw metadata read during each scan (LTFS index XML, cartridge memory dumps,
+BRU block 0 headers, and BRU deep-scan file records) so restores can plan exact block offsets
+offline. Paths inside `catalog.db` are stored relative to the catalog folder so you can move or
+rename the folder freely.
 
-The server answers only on 127.0.0.1, checks the Host and Origin headers, and needs a custom
-header on every request that changes something.
+`lto_web.py` binds exclusively to `127.0.0.1` for single-user local access, validates `Host` and
+`Origin` headers, and requires a custom header on every state-changing request.
 
-To run the tests: `make && /usr/bin/python3 tests/sim_suite.py`.
+To run the simulator test suite locally (no tape drive required):
 
-## Limitations
+```sh
+make && /usr/bin/python3 tests/sim_suite.py
+```
 
-- BRU archives written with compression (`-Z`) cannot be restored here; use BRU for those. If a
-  BRU tape's command line is unknown (a continuation tape whose first tape is not cataloged),
-  compression cannot be ruled out, though every block is still checked.
-- BRU stores at most 128 bytes of each path. Longer paths are cut short in the catalog and
-  flagged.
-- tar tapes are detected but not listed. Encrypted tapes are only detected.
-- LTFS symbolic links are cataloged but not restored.
-- One drive: the first sequential-access device macOS reports.
-- Deep-scan progress and time left are estimates, because the cartridge memory reports space used
-  after drive compression.
-- TapeAlert flags come from the cartridge memory and describe the session that last used the tape,
-  which may have been on another drive.
-- The server has no login. It is for one person on one Mac.
-- The app keeps the Mac awake during tape jobs, but a laptop still sleeps when its lid closes.
+## Operational notes
+
+- **One tape drive at a time.** LTO App opens the first sequential-access device macOS reports.
+- **Keep laptop lids open during long jobs.** LTO App holds a macOS power assertion so an idle Mac
+  won't fall asleep mid-scan or mid-restore, but closing a MacBook lid still forces system sleep.
+- **Deep-scan progress is an estimate.** Cartridge memory reports space used *after* hardware tape
+  compression, so BRU deep-scan percentages and remaining-time estimates adjust as reading
+  proceeds.
+- **TapeAlert flags reflect the cartridge's last session.** TapeAlert warnings are read from the
+  cartridge's memory chip and describe whichever drive and session used the tape most recently.
 
 ## License
 
