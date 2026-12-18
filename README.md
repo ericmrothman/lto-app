@@ -68,8 +68,8 @@ reinstalling never touches them.
 | Tape format | Cataloging | Restore | Verification & format limits |
 | :--- | :--- | :--- | :--- |
 | **LTFS** | Seconds (reads index only) | Files, folders, or full tape | Verified against MD5 (`com.yoyotta.ch.md5`) or XXH64 (`ltfs.hash.xxhash64sum`). Symbolic links are cataloged in the file tree but skipped during restore. |
-| **BRU PE** (uncompressed) | Seconds for header; ~1–3 hr deep scan on LTO-5 for full file list | Files, folders, full tape, and multi-tape spanned sets | Verified block by block (block numbers, file sequence, and path). BRU's header format caps paths at 128 bytes; longer paths are cut short on tape and flagged in the catalog. |
-| **BRU PE** (`-Z` compressed) | Header and deep-scan file list | Not supported (requires BRU) | Flagged from the archive header's recorded command line. |
+| **BRU PE** | Seconds for header; ~1–3 hr deep scan on LTO-5 for full file list | Files, folders, full tape, and multi-tape spanned sets | Standard BRU PE archives (including normal LTO hardware drive compression). Verified block by block (block numbers, file sequence, and path). BRU's header format caps paths at 128 bytes; longer paths are cut short on tape and flagged. |
+| **BRU PE** (with `-Z` software flag) | Header and deep-scan file list | Not supported (requires BRU) | Rare legacy `bru -Z` software compression (off by default in BRU PE on LTO), detected from the archive header's recorded command line. |
 | **`tar` / encrypted** | Identified during scan | Not supported | Reports what kind of tape is in the drive rather than failing mysteriously. |
 
 ### LTFS tapes
