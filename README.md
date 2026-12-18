@@ -11,6 +11,8 @@ milliseconds with the drive turned off. When you need a project back, queue the 
 you want, load the cartridge it asks for, and restore them to disk, verified against the tape's MD5
 or XXH64 checksums on LTFS and checked block by block on BRU.
 
+![LTO App showing the Scan tab, search bar, and Tape shelf](docs/screenshot.png)
+
 ## Why it is safe on irreplaceable tapes
 
 LTO App cannot write to, format, or erase a tape.
