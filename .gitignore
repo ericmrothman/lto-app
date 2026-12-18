@@ -1,0 +1,12 @@
+catalog.db*
+indexes/
+lto_web.log
+.lto_web.port
+.lto_web.lock
+bin/
+build/
+LTO App.app/
+LTO Catalog.app/
+__pycache__/
+*.pyc
+.DS_Store

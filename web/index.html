@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LTO App</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<div class="page">
+
+  <header class="masthead">
+    <p class="wordmark">LTO App</p>
+    <p class="small secondary" id="shelf-summary"></p>
+    <div class="catalog-menu" id="catalog-menu" hidden>
+      <button type="button" class="button button-sm" id="catalog-button" aria-haspopup="menu" aria-expanded="false" aria-controls="catalog-popover">Catalog</button>
+      <div class="menu" id="catalog-popover" role="menu" aria-labelledby="catalog-button" hidden>
+        <div class="menu-current">
+          <p class="strong" id="menu-name"></p>
+          <p class="small secondary menu-path" id="menu-path"></p>
+          <button type="button" class="link quiet small" id="menu-reveal" role="menuitem">Show in Finder</button>
+        </div>
+        <p class="small secondary menu-label" id="menu-recent-label">Recent</p>
+        <ul class="menu-recent" id="menu-recent"></ul>
+        <div class="menu-actions">
+          <button type="button" class="menu-item" id="menu-new" role="menuitem">New catalog…</button>
+          <button type="button" class="menu-item" id="menu-open" role="menuitem">Open catalog…</button>
+          <button type="button" class="menu-item" id="menu-export" role="menuitem">Export copy…</button>
+        </div>
+        <p class="small error-text menu-status" id="menu-status" role="status" hidden></p>
+      </div>
+    </div>
+  </header>
+  <p class="small notice" id="sync-warning" role="note" hidden></p>
+
+  <section class="sheet" id="export-sheet" aria-labelledby="export-title" hidden>
+    <div class="sheet-head">
+      <p class="strong" id="export-title">Export a copy</p>
+      <button type="button" class="button button-sm" id="export-close">Close</button>
+    </div>
+    <fieldset class="choices" id="export-kind">
+      <legend class="small secondary">What to export</legend>
+      <label class="choice">
+        <input type="radio" name="export-kind" value="db" checked>
+        <span><span class="strong">Browse-only database (.db)</span>
+          <span class="small secondary block" id="export-db-note">One file. Search and browse every tape; restoring needs the tape indexes.</span></span>
+      </label>
+      <label class="choice">
+        <input type="radio" name="export-kind" value="folder">
+        <span><span class="strong">Full catalog folder</span>
+          <span class="small secondary block" id="export-folder-note">The database and its tape indexes, needed to restore.</span></span>
+      </label>
+    </fieldset>
+    <p class="small secondary">The copy gets its own identity, so its restore queue starts empty. Too large for email: AirDrop it or copy it to a drive.</p>
+    <p class="sheet-actions">
+      <button type="button" class="button primary" id="export-go">Choose destination and export…</button>
+      <span class="small" id="export-status" role="status"></span>
+      <button type="button" class="button button-sm" id="export-reveal" hidden>Show in Finder</button>
+    </p>
+  </section>
+
+  <section class="card welcome" id="welcome" aria-labelledby="welcome-title" hidden>
+    <p class="subhead" id="welcome-title">Open a catalog</p>
+    <p class="welcome-text">A catalog is one file, catalog.db, that lists every file on every tape you scan. Its tape indexes live in a folder beside it.</p>
+    <p class="small error-text" id="welcome-problem" hidden></p>
+    <p class="welcome-actions">
+      <button type="button" class="button primary" id="welcome-new">Create a new catalog…</button>
+      <button type="button" class="button" id="welcome-open">Open an existing catalog (.db)…</button>
+    </p>
+    <p class="small secondary" id="welcome-status" role="status"></p>
+    <div class="welcome-recent" id="welcome-recent-box" hidden>
+      <p class="small secondary">Recent</p>
+      <ul class="menu-recent" id="welcome-recent"></ul>
+    </div>
+  </section>
+
+  <div id="workspace" hidden>
+
+  <div class="tabs" role="tablist" aria-label="Drive">
+    <button type="button" class="divider-tab tab-scan" id="tab-scan" role="tab" aria-selected="true" aria-controls="pane-scan">Scan</button>
+    <button type="button" class="divider-tab tab-restore" id="tab-restore" role="tab" aria-selected="false" aria-controls="pane-restore" tabindex="-1">Restore</button>
+  </div>
+  <section class="card scanner" id="scanner" aria-label="Drive" data-tab="scan">
+
+    <div class="strip" id="drive-strip">
+      <p class="strip-status">
+        <span class="dot" id="drive-dot" aria-hidden="true"></span>
+        <span class="strong" id="drive-text">Connecting to the catalog server</span>
+        <span class="small secondary" id="drive-note"></span>
+      </p>
+      <p class="strip-actions">
+        <button type="button" class="button button-sm" id="btn-check" hidden>Check drive</button>
+        <button type="button" class="button button-sm" id="btn-eject" hidden>Eject</button>
+      </p>
+    </div>
+
+    <div class="flight" id="flight" hidden>
+      <div class="flight-head">
+        <p class="flight-title"><span class="dot busy" aria-hidden="true"></span> <span class="strong" id="flight-title"></span></p>
+        <button type="button" class="button button-sm" id="btn-stop">Stop</button>
+      </div>
+      <div class="bar" id="flight-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" hidden><span id="flight-fill"></span></div>
+      <p class="small" id="flight-stats"></p>
+      <p class="small secondary" id="flight-settings"></p>
+    </div>
+
+    <div class="pane" id="pane-scan" role="tabpanel" aria-labelledby="tab-scan">
+      <div class="commit">
+        <p class="commit-main">
+          <button type="button" class="button primary" id="btn-scan">Scan tape</button>
+          <button type="button" class="button" id="btn-conveyor">Start conveyor</button>
+        </p>
+        <p class="commit-opts small">
+          <label class="toggle"><input type="checkbox" id="deep-scan"> Deep scan BRU</label>
+          <label class="toggle"><input type="checkbox" id="auto-eject"> Auto-eject</label>
+          <label class="toggle"><input type="checkbox" id="chime" checked> Chime</label>
+        </p>
+      </div>
+      <p class="small secondary deep-note" id="deep-note" hidden>Deep scan reads the whole BRU tape: about 1–3 hours. Keep the Mac awake.</p>
+    </div>
+
+    <div class="pane" id="pane-restore" role="tabpanel" aria-labelledby="tab-restore" hidden>
+      <div class="queue-head">
+        <p id="restore-need"></p>
+        <button type="button" class="button button-sm" id="restore-clear" hidden>Clear queue</button>
+      </div>
+      <div class="queue" id="restore-list"></div>
+
+      <form class="dest" id="restore-form" autocomplete="off">
+        <label class="small secondary" for="restore-dest">Restore into</label>
+        <span class="dest-row">
+          <input type="text" id="restore-dest" spellcheck="false">
+          <button type="button" class="button button-sm" id="restore-choose">Choose…</button>
+        </span>
+      </form>
+
+      <div class="commit">
+        <p class="commit-main">
+          <button type="button" class="button primary" id="btn-restore" disabled>Start restore</button>
+        </p>
+        <p class="commit-opts small">
+          <label class="toggle"><input type="checkbox" id="r-auto-eject"> Auto-eject</label>
+          <label class="toggle"><input type="checkbox" id="r-chime" checked> Chime</label>
+        </p>
+      </div>
+    </div>
+
+    <footer class="drive-foot">
+      <p class="small" id="last-scan"></p>
+      <p class="small" id="last-restore"></p>
+      <details class="log" id="log">
+        <summary class="small">Live log <span class="secondary" id="log-count"></span></summary>
+        <ol class="log-lines small" id="log-lines"></ol>
+      </details>
+    </footer>
+  </section>
+
+  <main>
+    <section class="finder" aria-label="Search">
+      <div class="search-row">
+        <input type="search" id="q" class="search" placeholder="Search file and folder names on every tape" autocomplete="off" spellcheck="false">
+        <select id="format" aria-label="Format">
+          <option value="">All formats</option>
+          <option value="ltfs">LTFS</option>
+          <option value="tar">tar</option>
+          <option value="bru">BRU</option>
+          <option value="unknown">Unknown</option>
+        </select>
+      </div>
+      <p class="small secondary" id="search-hint">Type at least 3 characters.</p>
+      <div id="results"></div>
+    </section>
+
+    <section class="lower" aria-label="Catalog">
+      <div class="tabs" role="tablist" aria-label="Catalog">
+        <button type="button" class="divider-tab tab-shelf" id="tab-shelf" role="tab" aria-selected="true" aria-controls="view-shelf">Tape shelf</button>
+        <button type="button" class="divider-tab tab-files" id="tab-files" role="tab" aria-selected="false" aria-controls="view-files" tabindex="-1">All files</button>
+      </div>
+      <div class="card catalog" id="catalog" data-view="shelf">
+
+        <div id="view-shelf" role="tabpanel" aria-labelledby="tab-shelf">
+          <div class="card-bar">
+            <label class="small inline-field">
+              <span class="secondary">Sort</span>
+              <select id="shelf-sort">
+                <option value="manual">Manual order</option>
+                <option value="az">A–Z</option>
+                <option value="za">Z–A</option>
+                <option value="written">Date written</option>
+                <option value="scanned">Recently scanned</option>
+              </select>
+            </label>
+          </div>
+          <p class="small error-text shelf-error" id="shelf-error" role="status" hidden></p>
+          <ul class="rows shelf-rows" id="shelf"></ul>
+        </div>
+
+        <div id="view-files" role="tabpanel" aria-labelledby="tab-files" hidden>
+          <div class="card-bar">
+            <form class="filters" id="files-filters" autocomplete="off">
+              <label class="field">
+                <span class="small secondary">Tape</span>
+                <select id="f-tape"><option value="">All tapes</option></select>
+              </label>
+              <label class="field">
+                <span class="small secondary">Extension</span>
+                <input type="text" id="f-ext" placeholder="e.g. mov, r3d" spellcheck="false">
+              </label>
+              <label class="field">
+                <span class="small secondary">Sort</span>
+                <select id="f-sort"></select>
+              </label>
+            </form>
+            <a class="button button-sm" id="export-csv" href="/api/files.csv">Export CSV</a>
+          </div>
+          <div class="files-head">
+            <nav class="crumbs small" id="files-crumbs" aria-label="Folder path"></nav>
+            <p class="segmented small" id="files-modes" role="group" aria-label="View">
+              <button type="button" id="mode-folders" aria-pressed="true">Folders</button><button type="button" id="mode-list" aria-pressed="false">List</button>
+            </p>
+          </div>
+          <p class="small secondary dir-stats" id="files-summary"></p>
+          <div class="listing" id="files-listing"></div>
+          <div class="pager small" id="files-pager"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+  </div>
+
+</div>
+</body>
+</html>
