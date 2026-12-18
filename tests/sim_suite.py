@@ -1,16 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end read-path tests against the tape simulator (src/lto_sim.h). Never touches a real drive,
-the real catalog, settings or drive lock: every child process gets LTO_SIM_TAPE, LTO_CATALOG_SETTINGS,
-LTO_CATALOG_LOCK and --db under one scratch folder (LTO_TEST_ROOT, default /tmp/lto_sim_suite).
-
-Tapes are built in pure Python (TapeImage below) straight into the simulator's on-disk format: LTFS
-volumes laid out the way an LTFS writer lays them out, and BRU PE archives in 2 KiB blocks.
-
-    /usr/bin/python3 tests/sim_suite.py [--keep] [test ...]
-
-Tests: ltfs_closed, ltfs_unclosed, ua, mirror_junk, bru, bru_spanned, run_stream, enospc, migrate, v7_fts,
-readonly_v6, reader_pool. Needs `make` first (bin/lto_read).
-"""
+"""Simulator end-to-end tests (make first): /usr/bin/python3 tests/sim_suite.py [--keep] [test ...]"""
 import base64
 import hashlib
 import json
@@ -29,7 +18,7 @@ REPO = Path(__file__).resolve().parent.parent
 ROOT = Path(os.environ.get("LTO_TEST_ROOT", "/tmp/lto_sim_suite"))
 PY = "/usr/bin/python3"
 RESULTS = []
-# Scratch settings and lock for this process too, before anything imports the lto package.
+# Scratch settings and lock must be set before anything imports the lto package.
 os.environ.update(LTO_CATALOG_SETTINGS=str(ROOT / "settings.json"), LTO_CATALOG_LOCK=str(ROOT / "drive.lock"))
 os.environ.pop("LTO_CATALOG_DB", None)
 if str(REPO) not in sys.path:
@@ -64,7 +53,6 @@ def tool(drive, catalog, exe, *args, extra_env=None):
 
 
 def insert(drive, tape):
-    """Put sim tape folder `tape` in sim drive `drive`."""
     drive.mkdir(parents=True, exist_ok=True)
     tape.mkdir(parents=True, exist_ok=True)
     cur = drive / "current"
@@ -92,7 +80,6 @@ def records(tape, part):
 
 
 def md5s(folder):
-    """tape-relative NFC path -> md5 for every file under folder."""
     out = {}
     for dirpath, _, files in os.walk(folder):
         for f in files:
@@ -121,10 +108,7 @@ def summary_of(p):
     return p.stdout + p.stderr
 
 
-# --------------------------------------------------------------------------- #
-# Simulator tape images: pN.idx (16 bytes per object: offset, length, type 0 data / 1 filemark),
-# pN.dat (record bytes back to back) and state (partitions, VCR, serial, MAM host attributes).
-# --------------------------------------------------------------------------- #
+# Sim image files pN.idx (16 bytes per object, offset/length/type 0 data 1 filemark), pN.dat, state
 class TapeImage:
     def __init__(self, folder, nparts, caps_mib=(36476, 1386103)):
         self.folder = fresh(folder)
@@ -135,7 +119,6 @@ class TapeImage:
         self.attrs = []
 
     def rec(self, part, data):
-        """Append one record; returns its block number."""
         self.dat[part].write(data)
         self.idx[part].write(struct.pack("<QII", self.off[part], len(data), 0))
         self.off[part] += len(data)
@@ -148,7 +131,7 @@ class TapeImage:
         return self.n[part] - 1
 
     def attr(self, part, ident, fmt, value, width=None, pad=b" "):
-        """MAM attribute: part -1 for host attributes, the real partition for 0x080C (VCI)."""
+        # part -1 for host attributes, the real partition for 0x080C (VCI)
         v = bytes(value)
         if width:
             v = v[:width].ljust(width, pad)
@@ -165,15 +148,11 @@ class TapeImage:
         (self.folder / "state").write_text("\n".join(state) + "\n")
 
 
-# --------------------------------------------------------------------------- #
-# LTFS fixtures
-# --------------------------------------------------------------------------- #
 LTFS_BLOCK = 524288
 FIX_CREATOR = "sim_suite fixture builder"
 
 
 def xxh64(data):
-    """XXH64, seed 0, as 16 lowercase hex digits (pure Python: test-sized inputs only)."""
     P1, P2, P3, P4, P5 = (11400714785074694791, 14029467366897019727, 1609587929392839161,
                           9650029242287828579, 2870177450012600261)
     M = (1 << 64) - 1
@@ -215,7 +194,6 @@ def ltfs_time(ns):
 
 
 def _xml_name(tag, s):
-    """<name>/<key>: percent-encoded when XML 1.0 cannot carry it (C0 controls, like Icon\\r)."""
     esc = lambda t: t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     if not any(ord(c) < 0x20 or ord(c) == 0x7F for c in s):
         return f"<{tag}>{esc(s)}</{tag}>\n"
@@ -224,13 +202,11 @@ def _xml_name(tag, s):
 
 
 def entry(path, data=None, mtime=None, hashes="both", is_dir=False):
-    """One LTFS fixture item. data: bytes, or a callable returning bytes (built when written)."""
     return {"path": path, "data": data, "mtime": mtime or "2026-01-02T03:04:05.000000000Z", "hashes": hashes,
             "is_dir": is_dir}
 
 
 def gen_entries(spec, seed, hashes="both"):
-    """[(path, size)] -> entries with seeded random content (a path ending in '/' is a folder)."""
     rnd = random.Random(seed)
     out = []
     for i, (rel, size) in enumerate(spec):
@@ -244,7 +220,6 @@ def gen_entries(spec, seed, hashes="both"):
 
 
 def with_parents(entries):
-    """Add missing parent folders, then order like an LTFS writer: folder before contents, siblings by name."""
     have = {e["path"] for e in entries}
     out = list(entries)
     for e in entries:
@@ -257,8 +232,6 @@ def with_parents(entries):
 
 
 def write_files(img, entries, uid0):
-    """Data records for the files on partition 1 (LTFS_BLOCK records, last one short); fills each entry's
-    length, extent, hashes and fileuid."""
     for i, e in enumerate(entries):
         e["uid"] = uid0 + i
         if e["is_dir"]:
@@ -273,7 +246,6 @@ def write_files(img, entries, uid0):
 
 
 def index_xml(uuid, gen, loc, prev, label, entries, hiuid):
-    """An LTFS 2.4 index. loc/prev: (partition letter, block)."""
     t = "2026-12-01T00:00:00.000000000Z"
     times = lambda m: (f"<readonly>false</readonly>\n<creationtime>{m}</creationtime>\n<changetime>{m}</changetime>\n"
                        f"<modifytime>{m}</modifytime>\n<accesstime>{m}</accesstime>\n<backuptime>{t}</backuptime>\n")
@@ -323,7 +295,6 @@ def index_xml(uuid, gen, loc, prev, label, entries, hiuid):
 
 
 def put_index(img, part, xml):
-    """FM, index records, FM at the end of `part`; returns the index's first block."""
     img.fm(part)
     first = None
     for off in range(0, len(xml), LTFS_BLOCK):
@@ -334,20 +305,13 @@ def put_index(img, part, xml):
 
 
 def vci(vcr, gen, block, uuid):
-    """MAM 0x080C, 70 bytes: 08 | VCR (8) | generation (8) | index block (8) | 002B | 'LTFS\\0' uuid '\\0' 01."""
+    # MAM 0x080C, 70 bytes: 08 | VCR (8) | generation (8) | index block (8) | 002B | 'LTFS\0' uuid '\0' 01
     return (bytes([8]) + vcr.to_bytes(8, "big") + gen.to_bytes(8, "big") + block.to_bytes(8, "big")
             + (43).to_bytes(2, "big") + b"LTFS\0" + uuid.encode() + b"\0\x01")
 
 
 def build_ltfs(folder, barcode, label, batches, closed=True, tail=None, torn=False, serial=None, uuid=None):
-    """An LTFS volume in the simulator's format, laid out like an LTFS writer: both partitions start
-    VOL1, FM, label, FM, FM, generation-1 index, FM (index at block 5). Each batch of files goes to
-    partition 1 followed by an index construct (FM, index, FM): generation 2, 3, ...
-
-    closed: partition 0's index is rewritten with the last generation and both VCIs point at it.
-    Not closed (a writer that died): partition 0 keeps generation 1, the partition 1 VCI names the last
-    sync but the MAM VCR moved on, `tail` files sit after the last index, and torn=True ends partition 1
-    with half of the next index. Returns (serial, uuid, every entry)."""
+    # Both partitions start VOL1, FM, label, FM, FM, gen-1 index, FM. Each batch adds files + FM, index, FM on p1.
     serial = serial or ("SIM" + hashlib.md5(str(folder).encode()).hexdigest()[:7].upper())
     uuid = uuid or str(__import__("uuid").uuid5(__import__("uuid").NAMESPACE_URL, str(folder)))
     img = TapeImage(folder, 2)
@@ -363,7 +327,7 @@ def build_ltfs(folder, barcode, label, batches, closed=True, tail=None, torn=Fal
         img.fm(p)
         img.rec(p, lab.encode())
         img.fm(p)
-    # partition 0's index construct (blocks 4..6) goes on last: generation 1, or the final one when closed
+    # partition 0's index construct (blocks 4..6) is written last
     assert put_index(img, 1, index_xml(uuid, 1, ("b", 5), None, label, [], 1)) == 5
     done, gen, prev, uid = [], 1, ("b", 5), 2
     for batch in batches:
@@ -382,7 +346,7 @@ def build_ltfs(folder, barcode, label, batches, closed=True, tail=None, torn=Fal
     else:
         img.attr(0, 0x080C, 0, vci(vcr - gen + 1, 1, 5, uuid))
         img.attr(1, 0x080C, 0, vci(vcr, gen, prev[1], uuid))
-        vcr += 50                       # data written after the last sync moved the VCR on
+        vcr += 50  # unsynced writes moved the VCR on
         if tail:
             tail = with_parents(tail)
             write_files(img, tail, uid)
@@ -408,12 +372,10 @@ def build_ltfs(folder, barcode, label, batches, closed=True, tail=None, torn=Fal
 
 def _lto_constants():
     global MD5_KEY, XXH_KEY
-    from lto.restore import MD5_KEY, XXH_KEY     # the keys restore checks: never retyped here
+    from lto.restore import MD5_KEY, XXH_KEY
 
 
 def scan_and_restore(drive, tape, catalog_dir, dest, args=("--all",)):
-    """A fresh catalog scans the tape and restores it; returns (scan output, {path: md5} restored, nfiles,
-    restore output)."""
     db = fresh(catalog_dir) / "catalog.db"
     insert(drive, tape)
     s = cli(drive, db, "scan")
@@ -439,9 +401,6 @@ def want_md5s(entries, prefix=""):
     return out
 
 
-# --------------------------------------------------------------------------- #
-# LTFS tests
-# --------------------------------------------------------------------------- #
 CLOSED_SPEC = [("Show/a.mov", 900000), ("Show/b/c.wav", LTFS_BLOCK * 3), ("Show/b/d.txt", 77),
                ("Show/b/e.bin", LTFS_BLOCK * 2 + 5), ("Show/empty", 0), ("Show/zz/", 0)]
 
@@ -450,7 +409,7 @@ def t_ltfs_closed():
     print("ltfs_closed: a cleanly closed LTFS tape scans coherent and restores with MD5 and XXH64 checks")
     drive = ROOT / "ltfs_drive"
     ents = gen_entries(CLOSED_SPEC, 1)
-    ents[1]["hashes"] = "xxh"              # c.wav: only an XXH64 (restore falls back to it)
+    ents[1]["hashes"] = "xxh"  # c.wav has only an XXH64
     ents[2]["hashes"] = "md5"
     serial, uuid, _ = build_ltfs(ROOT / "tapes" / "closed", "LTO01A", "Archive_01", [ents])
     check("pure-Python XXH64 matches the reference vectors (the 32-byte+ path is checked by the restore below)",
@@ -473,7 +432,6 @@ def t_ltfs_closed():
           f"{sorted(got)}")
     check("restore: 5 verified (MD5, or XXH64 where the index has only that)", "5 MD5 verified" in r or
           "MD5: 5 verified" in r, r[-400:])
-    # A wrong XXH64 in the index must fail the file, not pass it.
     bad = ROOT / "cat_closed_badxxh"
     if bad.exists():
         shutil.rmtree(bad)
@@ -485,7 +443,6 @@ def t_ltfs_closed():
     p = cli(drive, bad / "catalog.db", "restore", "LTO01A", "--path", "/Show/b/c.wav", "--dest",
             fresh(ROOT / "rest_badxxh"), check=False)
     check("a wrong XXH64 is reported as a mismatch", p.returncode != 0 and "1 mismatched" in p.stdout, summary_of(p)[-400:])
-    # Selective restore: one folder.
     p = cli(drive, ROOT / "cat_closed" / "catalog.db", "restore", "LTO01A", "--path", "/Show/b", "--dest",
             fresh(ROOT / "rest_closed_b"))
     got = md5s(next((ROOT / "rest_closed_b").iterdir()))
@@ -585,7 +542,6 @@ def t_mirror_junk():
 
 
 def mirror_catalog():
-    """cat_mir: MR001A and its identical B copy MR001B, both scanned (B linked by mirror_of)."""
     db = ROOT / "cat_mir" / "catalog.db"
     if db.exists():
         return db
@@ -600,11 +556,9 @@ def mirror_catalog():
     return db
 
 
-# --------------------------------------------------------------------------- #
-# BRU PE fixtures: 2048-byte blocks, ASCII-hex header fields (see lto_read.c, bru-scan)
-# --------------------------------------------------------------------------- #
+# BRU PE: 2048-byte blocks with ASCII-hex header fields (see lto_read.c bru-scan)
 BRU_BLK = 2048
-BRU_TS = 1700000000                     # 2023-11-14T22:13:20Z
+BRU_TS = 1700000000
 BRU_HOST = ("Darwin", "studio", "22.6.0", "arm64")
 
 
@@ -622,7 +576,7 @@ def bru_block(magic, blk, ts, bufsize, path=b"", file_blk=0, seq=0, payload=b"",
     _hexf(b, 0x98, 8, ts)
     _hexf(b, 0xA0, 8, bufsize)
     b[0xB0:0xB4] = magic
-    _hexf(b, 0xB4, 4, 0)                 # volume number: set when the block is put on a tape
+    _hexf(b, 0xB4, 4, 0)  # volume number, set when the block goes on a tape
     _hexf(b, 0xC4, 8, seq)
     _hexf(b, 0xDC, 4, len(payload))
     b[poff:poff + len(payload)] = payload
@@ -630,9 +584,7 @@ def bru_block(magic, blk, ts, bufsize, path=b"", file_blk=0, seq=0, payload=b"",
 
 
 def bru_archive(entries, ts, bufsize, label, command):
-    """One BRU archive as a list of 2048-byte blocks numbered from 0: a 1234 volume header, then per entry
-    a 2345 header (first 1 KiB of data at 0x400), an optional 6789 xattr block, 3456 data blocks (1792 bytes
-    each at 0x100), and a 4567 trailer. entries: (kind 'dir'|'file', path, data, mtime, xattr)."""
+    # 1234 vol header, per entry 2345 hdr (data at 0x400), opt. 6789 xattr, 3456 data (1792 B at 0x100), 4567 end
     h = bru_block(b"1234", 0, ts, bufsize, poff=0x100, payload=b"")
     h[0x100:0x100 + 23] = b"*** BRU BACKUP DATA ***"
     _hexf(h, 0xDC, 4, 0)
@@ -662,7 +614,6 @@ def bru_archive(entries, ts, bufsize, label, command):
 
 
 def bru_records(blocks, bufsize, vol):
-    """Blocks -> records of bufsize bytes, the archive's last record short (a padding block if needed)."""
     bpr = bufsize // BRU_BLK
     if len(blocks) % bpr == 0:
         blocks = blocks + [bytearray(BRU_BLK)]
@@ -678,7 +629,6 @@ def bru_records(blocks, bufsize, vol):
 
 
 def build_bru(folder, barcode, archives, serial, vol=0):
-    """A single-partition BRU tape: each archive's records, then a filemark. archives: [records]."""
     img = TapeImage(folder, 1, caps_mib=(1430511,))
     for recs in archives:
         for r in recs:
@@ -689,7 +639,6 @@ def build_bru(folder, barcode, archives, serial, vol=0):
 
 
 def bru_entries(spec, seed, root):
-    """[(rel path, size or None for a folder, xattr)] -> archive entries with seeded data."""
     rnd = random.Random(seed)
     out = []
     for i, (rel, size, xa) in enumerate(spec):
@@ -715,7 +664,7 @@ def t_bru():
     print("bru: scan (header only), deep scan (folder tree), selective and full restore, byte for byte")
     drive = ROOT / "bru_drive"
     root = "/Volumes/Media"
-    bufsize = 0x2000                                    # 4 blocks per record
+    bufsize = 0x2000
     a1 = bru_entries([("Show", None, False), ("Show/a.mov", 50000, True), ("Show/b", None, False),
                       ("Show/b/c.wav", 9000, False), ("Show/b/d.txt", 300, False), ("Show/b/empty", 0, False),
                       ("Show/e.bin", 0x400 + 0x700 * 3, False)], 71, root)
@@ -776,13 +725,13 @@ def t_bru_spanned():
     drive = ROOT / "bru_drive"
     root = "/Volumes/Media"
     bufsize = 0x2000
-    big = 0x400 + 0x700 * 40                            # 41 blocks: split in the middle
+    big = 0x400 + 0x700 * 40
     ents = bru_entries([("Set", None, False), ("Set/a.bin", 7000, False), ("Set/big.mov", big, True),
                         ("Set/z.txt", 999, False), ("Set/zz/y.bin", 4000, False)], 81, root)
     blocks = bru_archive(ents, BRU_TS, bufsize, "Span_Set", "bru -c -b 8k -L Span_Set /Volumes/Media/Set")
     bpr = bufsize // BRU_BLK
     hdr = next(i for i, b in enumerate(blocks) if b[0xB0:0xB4] == b"2345" and b"big.mov" in b[:128])
-    cut = (hdr + 20) // bpr * bpr                   # a record boundary inside big.mov's data
+    cut = (hdr + 20) // bpr * bpr  # a record boundary inside big.mov's data
     assert blocks[cut][0xB0:0xB4] == b"3456" and b"big.mov" in blocks[cut][:128]
     v1, v2 = blocks[:cut], blocks[cut:]
     recs1 = [bytes(b"".join(_vol(b, 0) for b in v1[i:i + bpr])) for i in range(0, len(v1), bpr)]
@@ -835,9 +784,6 @@ def _vol(b, v):
     return b
 
 
-# --------------------------------------------------------------------------- #
-# The stream runner, Ctrl-C and disk-full paths, schema migrations, FTS, read-only copies
-# --------------------------------------------------------------------------- #
 FAKE_TOOL = r'''import json, os, signal, sys, time
 mode, mark = sys.argv[1], sys.argv[2]
 def out(o):
@@ -1023,7 +969,6 @@ def t_enospc():
 
 
 def inproc():
-    """Import the app in this process, pointed at scratch settings, lock and simulator only."""
     os.environ.update(LTO_CATALOG_SETTINGS=str(ROOT / "settings.json"), LTO_CATALOG_LOCK=str(ROOT / "drive.lock"),
                       LTO_SIM_TAPE=str(ROOT / "inproc_drive"))
     os.environ.pop("LTO_CATALOG_DB", None)
@@ -1034,8 +979,7 @@ def inproc():
 
 
 def fts_ok(conn):
-    """FTS5's own check. rank = 1 matters: on an external-content table the plain form checks only the
-    index against itself; with rank = 1 it also compares every indexed row with files."""
+    # rank = 1 also compares every indexed row with files (plain form checks only the external-content index)
     try:
         conn.execute("INSERT INTO files_fts(files_fts) VALUES('integrity-check')")
         conn.execute("INSERT INTO files_fts(files_fts, rank) VALUES('integrity-check', 1)")
@@ -1045,7 +989,6 @@ def fts_ok(conn):
 
 
 def search_matches_like(db, conn, terms):
-    """search_files == a LIKE scan for every term (all terms here are >= 3 chars: the FTS path)."""
     for q in terms:
         rows, counts = db.search_files(conn, q, limit=10 ** 6)
         esc = lambda t: "%" + t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
@@ -1095,7 +1038,7 @@ def t_v7_fts():
     r1 = synth_rows("TAPE_A", seed=1)
     db.ingest_rows(conn, "S1", {"format": "ltfs", "barcode": "AA001A"}, r1)
     check("ingest: integrity-check passes, search == LIKE", fts_ok(conn) and search_matches_like(db, conn, terms))
-    r1b = [r for r in synth_rows("TAPE_A", seed=2) if "Folder 05" not in r["path"]]      # changed, one folder gone
+    r1b = [r for r in synth_rows("TAPE_A", seed=2) if "Folder 05" not in r["path"]]
     db.ingest_rows(conn, "S1", {"format": "ltfs"}, r1b)
     gone = db.search_files(conn, "Folder 05")[0]
     check("re-ingest: integrity-check passes, removed paths gone from search", fts_ok(conn) and not gone
@@ -1119,11 +1062,10 @@ def t_v7_fts():
     conn.execute("VACUUM INTO ?", (str(bad),))
     conn.close()
     c2 = sqlite3.connect(bad)
-    c2.execute("DELETE FROM files WHERE id = (SELECT MAX(id) FROM files)")       # files changed behind FTS's back
+    c2.execute("DELETE FROM files WHERE id = (SELECT MAX(id) FROM files)")  # files changed behind FTS's back
     c2.commit()
     check("negative control: integrity-check catches files out of step with files_fts", not fts_ok(c2))
     c2.close()
-    # Promote: a primary with a mirror hands its files to the mirror, re-ingested from the mirror's saved index.
     src = mirror_catalog().parent
     dst = ROOT / "cat_v7_promote"
     if dst.exists():
@@ -1153,7 +1095,7 @@ def t_readonly_v6():
     conn = db.open_db(path, create=True, backfill=False)
     db.ingest_rows(conn, "S1", {"format": "ltfs", "barcode": "RO001A"}, synth_rows("TAPE_A", seed=4))
     db.ingest_rows(conn, "S2", {"format": "ltfs", "barcode": "RO002A"}, synth_rows("TAPE_B", seed=5))
-    terms = ["Folder 01", "clip_03", ".wav", "TAPE_B clip_00", "Folder"]     # "Folder 01": the LIKE fallback
+    terms = ["Folder 01", "clip_03", ".wav", "TAPE_B clip_00", "Folder"]  # "Folder 01" takes the LIKE fallback
     want = {q: [(r["id"], r["path"]) for r in db.search_files(conn, q, limit=50)[0]] for q in terms}
     want_counts = {q: db.search_files(conn, q, limit=50)[1] for q in terms}
     want_list = queries.list_files(conn, queries.file_filter(sort="size_asc"), 20, 0)
@@ -1313,7 +1255,7 @@ def main():
     for name in args or TESTS:
         try:
             TESTS[name]()
-        except Exception as e:           # noqa: BLE001 - report and go on to the next test
+        except Exception as e:  # noqa: BLE001
             import traceback
             traceback.print_exc()
             check(f"{name}: ran to the end", False, repr(e))

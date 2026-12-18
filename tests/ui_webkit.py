@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Drive the web UI in headless WebKit (Playwright) against an isolated server and a simulated tape.
-Never touches the real drive, catalog, settings or drive lock: the server runs with LTO_SIM_TAPE,
-LTO_CATALOG_SETTINGS, LTO_CATALOG_LOCK and --db under /tmp/lto_ui, on its own port.
-
-    <python with playwright> tests/ui_webkit.py      (screenshots land in /tmp/lto_ui/shots)
-"""
+"""Headless WebKit UI tests on a sim tape: <playwright python> tests/ui_webkit.py (shots in /tmp/lto_ui/shots)"""
 import hashlib
 import json
 import os
@@ -63,8 +58,6 @@ T0 = "2026-01-02T03:04:05.000000000Z"
 
 
 def ltfs_tape(tape, src, barcode, label, serial):
-    """A closed two-partition LTFS sim tape holding every file under src (no writer involved): VOL1, label and
-    index on partition 0; VOL1, label, file data and the same index on partition 1; MAM barcode and both VCIs."""
     def vol1():
         v = bytearray(b" " * 80)
         v[0:4], v[4:10], v[10:11], v[24:28], v[79:80] = b"VOL1", barcode.encode(), b"L", b"LTFS", b"4"
@@ -255,7 +248,7 @@ def run_ui(tape_a, tape_b, src):
         wait_for(lambda: "UI001A" in (page.text_content("#drive-text") or ""), 30)
         page.click("#tab-restore")
         page.wait_for_timeout(300)
-        page.click("text=UI001A")       # open it on the shelf
+        page.click("text=UI001A")
         page.wait_for_timeout(500)
         btns = page.query_selector_all(".shelf-rows .qbtn")
         if btns:
@@ -273,8 +266,7 @@ def run_ui(tape_a, tape_b, src):
               and "Nothing queued" in page.text_content("#restore-need"), page.text_content("#tab-restore"))
         print("in flight: hidden panes are not rebuilt, but a finished restore still trims the queue")
         page.wait_for_timeout(1500)
-        # One synchronous evaluate, so no live SSE event can land in between. The server publishes
-        # last_restore while activity is still 'restoring' (restore=None, then last_restore, then idle).
+        # One synchronous evaluate so no SSE event lands mid-check, since last_restore arrives while still 'restoring'.
         r = page.evaluate("""() => {
             const base = JSON.parse(JSON.stringify(snap));
             const t = { serial: 'SIMX', barcode: 'XX001A', type: 'tape', size_bytes: 10, file_count: 1 };
@@ -309,7 +301,6 @@ def run_ui(tape_a, tape_b, src):
         browser.close()
 
 
-# Captures the page's EventSource so a test can deliver synthetic events through the real listeners.
 CAPTURE_ES = """
 (() => {
   const Real = window.EventSource;
@@ -318,7 +309,6 @@ CAPTURE_ES = """
 })();
 """
 
-# Stands in for LTO App.app's window.webkit.messageHandlers.lto, recording what the page sends.
 FAKE_BRIDGE = """
 (() => {
   window.__msgs = [];

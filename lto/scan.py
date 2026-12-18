@@ -1,4 +1,4 @@
-"""Scan: identify the tape in the drive (MAM, block 0), catalog it, and the removal poll used by watch."""
+"""Tape identification and cataloging (MAM, block 0), plus the watch removal poll."""
 import datetime as dt
 import json
 import time
@@ -54,7 +54,6 @@ def _scan(conn, box, notes, eject, force, log):
 
 
 def _scan_loaded(conn, meta, warn, log, box, notes, force, tmpdir):
-    # 1. MAM, both partitions
     mam0 = lto("mam", "--partition", 0)
     mam1 = lto("mam", "--partition", 1)
     meta["lto_read"]["mam_p0"], meta["lto_read"]["mam_p1"] = mam0, mam1
@@ -81,7 +80,6 @@ def _scan_loaded(conn, meta, warn, log, box, notes, force, tmpdir):
     enc_pos = attr_val(a0, 0x0224)
     mam_label = attr_val(a0, 0x0803)
 
-    # 2. Rewind, ensure partition 0, read block 0
     rw = lto("rewind", check=True)
     meta["lto_read"]["rewind"] = rw
     if (rw.get("position") or {}).get("partition", 0) != 0:
@@ -104,7 +102,7 @@ def _scan_loaded(conn, meta, warn, log, box, notes, force, tmpdir):
     elif b0.get("result") == "data" and data[257:262] == b"ustar":
         fmt = "tar"
     elif b0.get("result") == "data" and parse_bru_any(data):
-        fmt = "bru"     # header parsed below; file list still needs a deep scan
+        fmt = "bru"
     elif not b0.get("ok"):
         warn(f"block 0 read failed: {sense_str(b0)}")
     if fmt != "ltfs" and enc_pos is not None and enc_pos != 0xFFFFFFFFFFFFFFFF:
@@ -139,14 +137,14 @@ def _scan_loaded(conn, meta, warn, log, box, notes, force, tmpdir):
                     bf = bru_continuation_fields(conn, h, serial)
                     old = conn.execute("SELECT label FROM tapes WHERE tape_serial = ?", (serial,)).fetchone()
                     if mam_label or (old and not is_bru_placeholder_label(old["label"])):
-                        bf["label"] = None          # keep a real label; only placeholders get replaced
+                        bf["label"] = None          # only placeholder labels get replaced
                     log(f"  BRU continuation tape: volume {h['volume']} of the archive written {h['format_time']}")
                 else:
                     bf = bru_tape_fields(h)
                 fields.update({k: v for k, v in bf.items() if v})
                 mam_label = bf["label"] or mam_label
                 log(f"  BRU header: label={bf['label']!r} written={bf['format_time']} creator={bf['creator']!r}")
-                # Same BRU tape already deep scanned (header written at the same time): keep its file list.
+                # Same format_time is the same BRU write. Keep the deep-scanned file list.
                 row = conn.execute("SELECT format, needs_deep_scan, format_time FROM tapes WHERE tape_serial = ?",
                                    (serial,)).fetchone()
                 if (not force and row and row["format"] == "bru" and not row["needs_deep_scan"]

@@ -1,9 +1,3 @@
-/* LTO App — calm utilitarian (Index Space school).
-   Type: display 2.25 / heading 1.5 / subhead 1.2 / body 1 / small .8125 rem.
-   Ink: #111 + alpha only. Space: 4 8 12 20 32 52.
-   Surfaces: mint (Scan), sky (Restore), neutral (Tape shelf), lavender (All files); paper inside a card. */
-
-/* Hanken Grotesk when web/fonts/hanken-grotesk.woff2 is present (or installed); the system face otherwise. */
 @font-face {
   font-family: "Hanken Grotesk";
   src: local("Hanken Grotesk"), url("/fonts/hanken-grotesk.woff2") format("woff2");
@@ -20,8 +14,8 @@
   --mint: #9EE6C4;
   --sky: #98CCEE;
   --neutral: #E5E4E4;
-  --lavender: #DED5EB;        /* All files: ~13:1 with --ink, distinct from paper and neutral */
-  --qcol: 5rem;               /* the Queue / Queued column: fixed, so rows never jitter */
+  --lavender: #DED5EB;
+  --qcol: 5rem;               /* fixed so rows don't shift when the label changes */
   --good: #1E7A4C;
   --warn: #A86A00;
   --bad: #C2362B;
@@ -33,9 +27,6 @@
 
 html { background: var(--paper); color: var(--ink); }
 
-/* An app window, not a page: no rubber-band bounce at the ends of a scroll, and no text selection on
-   controls (a drag across a tab or a button should never highlight it). Everything a person might copy
-   stays selectable: tape names, serials, paths, metadata, search results, the log and every input. */
 html, body, .queue, .log-lines { overscroll-behavior: none; }
 .tabs, .divider-tab, .button, .segmented button, .toggle, .grip, summary, .qbtn,
 .choice > span:first-of-type {
@@ -57,7 +48,6 @@ h1, h2, h3, p, ul, ol { margin: 0; padding: 0; }
 ul, ol { list-style: none; }
 [hidden] { display: none !important; }
 
-/* ---- type scale ---------------------------------------------------- */
 .display { font-size: 2.25rem; line-height: 1.15; font-weight: 500; letter-spacing: -0.01em; }
 .heading { font-size: 1.5rem; line-height: 1.25; font-weight: 500; }
 .subhead { font-size: 1.2rem; line-height: 1.35; font-weight: 500; }
@@ -67,13 +57,11 @@ ul, ol { list-style: none; }
 .faint { color: var(--ink-3); }
 .hash { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 0.8125rem; word-break: break-all; }
 
-/* ---- layout ---------------------------------------------------------- */
 .page { max-width: 64rem; padding: var(--s5) var(--s5) var(--s6); }
 
 .masthead { display: flex; align-items: baseline; gap: var(--s3); margin-bottom: var(--s4); }
 .wordmark { font-weight: 500; }
 
-/* ---- catalog menu: one framed button, a paper popover under it ---------- */
 .catalog-menu { position: relative; margin-left: auto; }
 #catalog-button { max-width: 22rem; overflow: hidden; text-overflow: ellipsis; }
 .menu {
@@ -99,12 +87,11 @@ ul, ol { list-style: none; }
 .menu-status { padding: var(--s2) var(--s3) 0; }
 
 .notice { color: var(--ink-2); margin: calc(-1 * var(--s2)) 0 var(--s4); max-width: 48rem; }
-.notice::before {    /* status color stays a dot */
+.notice::before {
   content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%;
   background: var(--warn); margin-right: var(--s2); position: relative; top: -2px;
 }
 
-/* ---- export sheet: framed, on paper, right under the masthead ----------- */
 .sheet { border: 1px solid var(--rule); border-radius: 4px; padding: var(--s4); margin-bottom: var(--s5); max-width: 48rem; }
 .sheet-head { display: flex; justify-content: space-between; align-items: baseline; gap: var(--s4); }
 .choices { border: 0; padding: 0; margin: var(--s3) 0; display: flex; flex-direction: column; gap: var(--s2); }
@@ -114,7 +101,6 @@ ul, ol { list-style: none; }
 .block { display: block; }
 .sheet-actions { display: flex; align-items: center; gap: var(--s3); flex-wrap: wrap; margin-top: var(--s4); }
 
-/* ---- welcome: no catalog open yet --------------------------------------- */
 .welcome { background: var(--neutral); max-width: 48rem; }
 .welcome-text { margin-top: var(--s2); max-width: 40rem; }
 #welcome-problem { margin-top: var(--s3); overflow-wrap: anywhere; }
@@ -127,10 +113,6 @@ main { margin-top: var(--s6); }
 .finder { max-width: 48rem; }
 .lower { margin-top: var(--s6); }
 
-/* ---- cards behind index-divider tabs ----------------------------------
-   One flat tint per card, no border, never nested. Each tab keeps its card's color:
-   the active tab runs flush into its card; the inactive one stops 4px short,
-   leaving a strip of paper. */
 .card { border-radius: 4px; padding: var(--s4); }
 .tabs { display: flex; align-items: flex-end; gap: var(--s1); }
 .divider-tab {
@@ -152,7 +134,6 @@ main { margin-top: var(--s6); }
 .catalog[data-view="shelf"] { background: var(--neutral); border-top-left-radius: 0; }
 .catalog[data-view="files"] { background: var(--lavender); }
 
-/* ---- status dot ------------------------------------------------------ */
 .dot {
   display: inline-block; width: 6px; height: 6px; border-radius: 50%;
   background: var(--ink-3); flex: none; position: relative; top: -2px;
@@ -163,7 +144,6 @@ main { margin-top: var(--s6); }
 .dot.busy { background: var(--ink); animation: blink 1s step-end infinite; }
 @keyframes blink { 50% { opacity: 0.2; } }
 
-/* ---- buttons: every action has a 1px frame at rest ------------------- */
 .button {
   font: inherit; font-weight: 500; color: var(--ink);
   background: transparent; border: 1px solid var(--ink); border-radius: 2px;
@@ -173,11 +153,9 @@ main { margin-top: var(--s6); }
 .button.primary { background: var(--ink); color: var(--paper); }
 .button:disabled { color: var(--ink-3); border-color: var(--ink-3); cursor: default; }
 .button.primary:disabled { background: transparent; }
-/* destructive: quiet at rest, red only once armed (the confirm step) */
 .button.danger { color: var(--ink-2); border-color: var(--ink-3); }
 .button.danger.armed { color: var(--bad); border-color: currentColor; }
 
-/* the one hover affordance */
 .button:not(:disabled):hover, a:hover, .link:hover, .row-title:hover,
 .rows > li > .row-main:hover .row-title, .entry-name:hover {
   text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 4px;
@@ -189,7 +167,6 @@ a, .link { color: inherit; text-decoration: none; cursor: pointer; }
 .link:disabled { color: var(--ink-3); cursor: default; text-decoration: none; }
 :focus-visible { outline: 1px solid var(--ink); outline-offset: 2px; }
 
-/* ---- inputs: a framed paper well on every surface --------------------- */
 input[type="text"], input[type="search"], select {
   font: inherit; color: var(--ink);
   background: var(--paper);
@@ -210,7 +187,6 @@ select { padding-right: 6px; cursor: pointer; }
 .toggle { display: inline-flex; align-items: center; gap: var(--s2); cursor: pointer; }
 .toggle input { accent-color: var(--ink); margin: 0; }
 
-/* Folders | List */
 .segmented { display: inline-flex; flex: none; }
 .segmented button {
   font: inherit; color: var(--ink); background: transparent; cursor: pointer;
@@ -221,13 +197,11 @@ select { padding-right: 6px; cursor: pointer; }
 .segmented button[aria-pressed="true"] { background: var(--ink); color: var(--paper); cursor: default; }
 .segmented button[aria-pressed="false"]:hover { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 4px; }
 
-/* ---- drive card: strip, in-flight monitor, Scan / Restore setup, footer ---- */
 .strip { display: flex; justify-content: space-between; align-items: baseline; gap: var(--s3) var(--s4); flex-wrap: wrap; }
 .strip-status { display: flex; align-items: baseline; gap: var(--s2); flex-wrap: wrap; min-width: 0; }
 .strip-actions { display: flex; gap: var(--s2); }
 
 .pane, .flight { border-top: 1px solid var(--rule); margin-top: var(--s4); padding-top: var(--s4); }
-/* while a job runs the monitor is the card's header: no strip above it, no rule */
 #drive-strip[hidden] + .flight { border-top: 0; margin-top: 0; padding-top: 0; }
 .commit { display: flex; justify-content: space-between; align-items: center; gap: var(--s3) var(--s4); flex-wrap: wrap; }
 .commit-main { display: flex; gap: var(--s2); flex-wrap: wrap; }
@@ -240,7 +214,6 @@ select { padding-right: 6px; cursor: pointer; }
 #flight-stats { margin-top: var(--s2); }
 #flight-stats:empty, #flight-settings:empty { display: none; }
 
-/* restore: the queue grouped by tape, in the order to insert them */
 .queue-head { display: flex; justify-content: space-between; align-items: baseline; gap: var(--s4); }
 .queue { margin-top: var(--s3); max-height: 16rem; overflow-y: auto; }
 .queue:empty { display: none; }
@@ -257,7 +230,6 @@ select { padding-right: 6px; cursor: pointer; }
 .drive-foot > p + p { margin-top: var(--s1); }
 #last-scan:empty, #last-restore:empty { display: none; }
 
-/* ---- log -------------------------------------------------------------- */
 .log { margin-top: var(--s2); }
 .log summary { cursor: pointer; width: max-content; }
 .log summary:hover { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 4px; }
@@ -265,7 +237,6 @@ select { padding-right: 6px; cursor: pointer; }
 .log-lines li { display: flex; gap: var(--s3); padding: 2px 0; }
 .log-lines time { color: var(--ink-2); flex: none; }
 
-/* ---- search ----------------------------------------------------------- */
 .search-row { display: flex; gap: var(--s3); align-items: stretch; }
 input.search { flex: 1; font-size: 1.2rem; padding: var(--s2) var(--s3); }
 #search-hint { margin-top: var(--s2); }
@@ -276,10 +247,8 @@ input.search { flex: 1; font-size: 1.2rem; padding: var(--s2) var(--s3); }
 .group-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s1) var(--s3); padding-bottom: var(--s2); border-bottom: 1px solid var(--ink); }
 .group-more { margin-top: var(--s2); }
 
-/* restore-queue links beside the panel title and search groups */
 .queue-link { white-space: nowrap; }
 
-/* the rightmost Queue / Queued button on every list row: quiet at rest, solid when queued */
 .qbtn {
   font: inherit; font-size: 0.8125rem; line-height: 1.45; color: var(--ink);
   background: transparent; border: 1px solid var(--ink-3); border-radius: 2px;
@@ -290,7 +259,6 @@ input.search { flex: 1; font-size: 1.2rem; padding: var(--s2) var(--s3); }
 .qbtn:not([aria-disabled="true"]):hover { border-color: var(--ink); }
 .qcell { width: var(--qcol); justify-self: end; }
 
-/* ---- rows (shelf, search matches, folder listing) --------------------- */
 .rows > li { border-bottom: 1px solid var(--rule); }
 .rows > li:first-child { border-top: 1px solid var(--rule); }
 .group .rows > li:first-child { border-top: 0; }
@@ -311,12 +279,10 @@ input.search { flex: 1; font-size: 1.2rem; padding: var(--s2) var(--s3); }
 .match-path { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .match-size { flex: none; text-align: right; min-width: 5.5rem; }
 
-/* ---- catalog card: top bar, shelf, manual reorder ---------------------- */
 .card-bar { display: flex; justify-content: space-between; align-items: flex-end; gap: var(--s3) var(--s4); flex-wrap: wrap; margin-bottom: var(--s4); }
 .shelf-error { margin-bottom: var(--s2); }
 
-/* The shelf card leaves a 32px left margin: the grip sits in it, beside the rows' hard edge.
-   No overflow or max-height here: a drag scrolls the window. */
+/* No overflow or max-height here so a drag scrolls the window. */
 .catalog[data-view="shelf"] { padding-left: var(--s5); }
 .shelf-rows { position: relative; }
 .shelf-rows > li { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) var(--qcol); column-gap: var(--s3); align-items: start; }
@@ -333,7 +299,6 @@ input.search { flex: 1; font-size: 1.2rem; padding: var(--s2) var(--s3); }
 .shelf-rows > li.is-dragging .row-main * { color: var(--ink-3); }
 .drop-rule { position: absolute; left: 0; right: 0; height: 2px; background: var(--ink); pointer-events: none; }
 
-/* ---- open tape: a flat paper sheet inside the shelf card (one level, no border) ---- */
 .panel { background: var(--paper); border-radius: 2px; padding: var(--s4); margin-bottom: var(--s4); }
 .panel-head { display: flex; justify-content: space-between; align-items: baseline; gap: var(--s4); }
 .panel-actions { display: flex; align-items: baseline; gap: var(--s3); }
@@ -353,7 +318,6 @@ input.search { flex: 1; font-size: 1.2rem; padding: var(--s2) var(--s3); }
 .mirror .dot { margin-right: var(--s1); }
 .mirror-remove { margin-left: auto; display: flex; align-items: baseline; gap: var(--s2); flex-wrap: wrap; }
 
-/* breadcrumbs: ancestors are underlined links, the current folder is plain */
 .crumbs { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s1) var(--s2); margin-top: var(--s5); }
 .crumbs .link { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 4px; text-decoration-color: var(--ink-3); }
 .crumbs .link:hover { text-decoration-color: currentColor; }
@@ -377,13 +341,11 @@ input.search { flex: 1; font-size: 1.2rem; padding: var(--s2) var(--s3); }
 .drawer dt { color: var(--ink-2); font-size: 0.8125rem; overflow-wrap: anywhere; padding-top: 2px; }
 .drawer dd { margin: 0; overflow-wrap: anywhere; }
 
-/* ---- all files: filters + export on top, then crumbs + Folders | List over the listing ---- */
 .filters { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--s3) var(--s4); }
 .filters select { max-width: 16rem; }
 .files-head { display: flex; justify-content: space-between; align-items: center; gap: var(--s4); margin-top: var(--s4); }
 .files-head .crumbs { margin-top: 0; }
 
-/* copies of one file, above its attributes */
 .copies { margin: var(--s2) 0 var(--s3); }
 .copy { display: grid; grid-template-columns: minmax(5rem, 8rem) 7rem 6.5rem minmax(0, 1fr) auto; gap: var(--s3); align-items: baseline; padding: 2px 0; }
 .copy .num { text-align: right; }

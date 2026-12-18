@@ -1,5 +1,4 @@
-"""Read-side catalog queries for the web app: tape rows, folder browsing, search, the All-files list
-and its CSV export. Pure SQLite reads; no drive access and no writes."""
+"""Read-side catalog queries for the web app. SQLite reads only, no drive access."""
 import collections
 import csv
 import io
@@ -19,8 +18,7 @@ def tape_json(r):
     return d
 
 
-# A mirror shows its primary's counts (it has no files rows of its own). Flat list: every cartridge,
-# mirrors included, so the client can look any of them up by serial.
+# Mirrors have no files rows, so they show their primary's dir_stats.
 TAPES_SQL = """
 SELECT t.*, d.file_count, d.dir_count, d.total_bytes AS file_bytes,
        COALESCE(p.barcode, p.label, p.tape_serial) AS mirror_of_name
@@ -104,9 +102,7 @@ def search(conn, q, tape, fmt, limit):
             "limit": limit, "groups": list(groups.values())}
 
 
-# ---- All files: one filter/sort definition shared by the JSON list and the CSV export ---- #
-# The size sorts are exact mirror images, so one files_size(size_bytes) index (rowid = id implied)
-# serves both, forwards and backwards, with no temp B-tree.
+# Size sorts mirror each other, so files_size serves both directions with no temp B-tree.
 FILE_SORTS = {
     "size_desc": "f.size_bytes DESC, f.id DESC",
     "size_asc": "f.size_bytes ASC, f.id ASC",
@@ -117,14 +113,12 @@ FILE_SORTS = {
 EXT_RE = re.compile(r"[a-z0-9]{1,10}")
 FILE_COLS = ("id", "tape_serial", "barcode", "label", "box", "path", "name", "size_bytes", "mtime", "start_block")
 FILES_FROM = "FROM files f JOIN tapes_v t ON t.tape_serial = f.tape_serial"
-# Below this many matching files, walking files_size in order (a random row lookup per index entry, most
-# of them rejected by the filter) loses to scanning the filtered rows and sorting them; see rows_sql.
+# Below this many matches, scan-and-sort beats walking files_size (a row lookup per index entry).
 INDEX_ORDER_MIN = 50_000
 
 
 class FileFilter(tuple):
-    """Unpacks as (where_sql, params, order_sql). Also keeps the tape and box predicates apart from the
-    f.* ones, so list_files can total a folder from dir_stats instead of scanning files."""
+    # tape/box predicates kept apart so file_totals can sum dir_stats instead of scanning files
     def __new__(cls, where, params, order, d, sort, ext, tape_where, tape_params):
         self = super().__new__(cls, (where, params, order))
         self.d, self.sort, self.ext = d, sort, ext
@@ -133,15 +127,13 @@ class FileFilter(tuple):
 
 
 def file_filter(tape=None, box=None, ext=None, sort=None, d=None):
-    """Validate All-files parameters; returns a FileFilter, which unpacks as (where_sql, params, order_sql).
-    Raises ValueError. d scopes to everything under one folder (recursively); '/' means the whole catalog."""
     where, params = ["f.is_dir = 0"], []
-    tw, tp = [], []                   # tape and box predicates: on t (tapes_v) only
+    tw, tp = [], []  # tape and box predicates, on t only
     d = norm_dir(d)
     if d != "/":
         where.append("f.path >= ? AND f.path < ?")     # '0' sorts right after '/'
         params += [d + "/", d + "0"]
-    if tape:    # a mirror's serial or barcode means its primary, which holds the files
+    if tape:  # a mirror means its primary
         tw.append("t.tape_serial IN (SELECT COALESCE(m.mirror_of, m.tape_serial) FROM tapes_v m "
                   "WHERE m.tape_serial = ? OR m.barcode = ? OR m.raw_barcode = ?)")
         tp += [tape, tape, tape]
@@ -156,7 +148,7 @@ def file_filter(tape=None, box=None, ext=None, sort=None, d=None):
         ext = ext.lower().lstrip(".")
         if not EXT_RE.fullmatch(ext):
             raise ValueError("ext must be 1-10 letters or digits, like mov")
-        where.append("f.name LIKE ?")     # ext is [a-z0-9] only, so no LIKE escaping needed
+        where.append("f.name LIKE ?")  # ext is [a-z0-9] only, so no LIKE escaping
         params.append("%." + ext)
     sort = sort or "size_desc"
     order = FILE_SORTS.get(sort)
@@ -167,29 +159,24 @@ def file_filter(tape=None, box=None, ext=None, sort=None, d=None):
 
 
 def file_totals(conn, flt):
-    """(file count, bytes) of everything the filter matches. Without an ext filter this is a sum over
-    dir_stats rows (recursive folder totals, one per tape holding the folder), which equals a scan of
-    files exactly: the f.path range of a folder is precisely the files that have it as an ancestor."""
+    # Without ext, summing dir_stats equals a files scan (the f.path range is exactly the subtree).
     where, params, _ = flt
     if isinstance(flt, FileFilter) and not flt.ext:
         tw = " AND " + flt.tape_where if flt.tape_where else ""
         return conn.execute("SELECT COALESCE(SUM(ds.file_count), 0), COALESCE(SUM(ds.total_bytes), 0) "
                             "FROM dir_stats ds JOIN tapes_v t ON t.tape_serial = ds.tape_serial "
                             f"WHERE ds.path = ?{tw}", [flt.d] + flt.tape_params).fetchone()
-    where, _ = rows_sql(flt, None)           # a plain scan: never a walk of the partial files_size index
+    where, _ = rows_sql(flt, None)  # total=None forces a plain scan of the filtered rows
     return conn.execute(f"SELECT COUNT(*), COALESCE(SUM(f.size_bytes), 0) {FILES_FROM}{where}", params).fetchone()
 
 
 def rows_sql(flt, total):
-    """(where_sql, order_sql) for the rows query. Walk files_size in order only for a size sort over a
-    large set: the first rows come straight off the index. Anything else (a narrow folder, one small tape,
-    a rare extension, or another sort) scans the filtered rows and sorts them: '+' keeps SQLite from
-    ordering by files_size, and '+f.is_dir' from using the partial index as a filter, since a walk of it
-    costs a random row lookup per entry. SQLite has no statistics here to make that call itself."""
+    # Walk files_size only for a size sort over a large set. Otherwise '+' stops ORDER BY using files_size
+    # and '+f.is_dir' stops the partial index acting as a filter (a row lookup per entry). No stats to decide.
     where, _, order = flt
     if order.startswith("f.size_bytes ") and total is not None and total >= INDEX_ORDER_MIN:
         return where, order
-    assert where.startswith(" WHERE f.is_dir = 0")        # file_filter always puts it first
+    assert where.startswith(" WHERE f.is_dir = 0")
     where = " WHERE +f.is_dir = 0" + where[len(" WHERE f.is_dir = 0"):]
     return where, ("+" + order if order.startswith("f.size_bytes ") else order)
 
@@ -205,18 +192,16 @@ def list_files(conn, flt, limit, offset):
             "limit": limit, "offset": offset}
 
 
-# ---- All files, Folders mode: one folder merged across every matching tape ---- #
 BROWSE_SORTS = {
     "name_asc": "name COLLATE NOCASE, path",
     "size_desc": "size_bytes DESC, name COLLATE NOCASE, path",
     "size_asc": "size_bytes ASC, name COLLATE NOCASE, path",
     "mtime_desc": "mtime DESC, name COLLATE NOCASE, path",
 }
-SEP = "\x1f"     # group_concat separator that cannot appear in a tape serial
+SEP = "\x1f"  # group_concat separator, cannot appear in a serial
 
 
 def tape_scope(conn, tape=None, box=None):
-    """Tapes matching the All-files Tape and Box filters, in shelf order: {serial: row}."""
     out = collections.OrderedDict()
     rows = conn.execute("SELECT tape_serial, barcode, raw_barcode, label, box, mirror_of FROM tapes_v "
                         "ORDER BY sort_order, barcode, tape_serial").fetchall()
@@ -232,7 +217,6 @@ def tape_scope(conn, tape=None, box=None):
 
 
 def tapes_label(barcodes):
-    """'LTO01A', 'LTO01A, LTO01B', or 'N tapes'."""
     return ", ".join(barcodes) if len(barcodes) <= 2 else f"{len(barcodes)} tapes"
 
 
@@ -270,8 +254,6 @@ def merged_browse(conn, d, tape, box, sort, limit, offset):
         LIMIT ? OFFSET ?""", [d] + serials + [limit, offset]).fetchall()
 
     def tape_list(serial_list, stats=None):
-        """Tapes holding a path, in shelf order. Folders carry each tape's own file count and bytes,
-        so the UI can tell true mirrors (same content) from unrelated folders that share a path."""
         ordered = [s for s in scope if s in serial_list] + sorted(s for s in serial_list if s not in scope)
         out = []
         for s in ordered:
@@ -316,21 +298,19 @@ CSV_GUARDED = {"barcode", "label", "box", "name"}
 
 
 def csv_safe(v):
-    """Stop spreadsheets from evaluating catalog text as a formula."""
+    # CSV formula injection guard
     if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r"):
         return "'" + v
     return v
 
 
 def iter_files_csv(conn, flt, batch=1000):
-    """Yield the export as UTF-8 byte chunks: BOM + header, then one chunk per cursor batch.
-    Uses the same plan choice as list_files (rows_sql): a large size sort walks files_size."""
     params = flt[1]
     where, order = rows_sql(flt, file_totals(conn, flt)[0])
     cols = ", ".join(("t." if c in ("barcode", "label", "box") else "f.") + c for c in CSV_COLS)
     cur = conn.execute(f"SELECT {cols} {FILES_FROM}{where} ORDER BY {order}", params)
     buf = io.StringIO()
-    w = csv.writer(buf, lineterminator="\r\n")     # RFC 4180: CRLF, minimal quoting, "" escapes
+    w = csv.writer(buf, lineterminator="\r\n")  # RFC 4180
     w.writerow(CSV_COLS)
     yield b"\xef\xbb\xbf" + buf.getvalue().encode("utf-8")
     while True:

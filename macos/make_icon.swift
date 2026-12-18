@@ -1,6 +1,4 @@
-// Draws the LTO App icon, an LTO cartridge on cream, into an .iconset folder for iconutil.
 // Usage: make_icon <output.iconset>
-// Same palette as the web UI: paper #FFF9EB, ink #111111, mint #9EE6C4, sky #98CCEE.
 
 import CoreGraphics
 import Foundation
@@ -14,14 +12,14 @@ func rgb(_ hex: UInt32, _ alpha: CGFloat = 1) -> CGColor {
 
 let paper = rgb(0xFFF9EB), ink = rgb(0x111111), mint = rgb(0x9EE6C4), sky = rgb(0x98CCEE)
 
-/// One drawing on a 1024 grid, scaled to `size` pixels. y grows upward (Core Graphics).
+// 1024 grid, y up.
 func draw(size: Int) -> CGImage {
     let ctx = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0,
                         space: CGColorSpace(name: CGColorSpace.sRGB)!,
                         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
     ctx.scaleBy(x: CGFloat(size) / 1024, y: CGFloat(size) / 1024)
 
-    // Tile: the standard macOS icon footprint (824 of 1024), cream with a hairline edge.
+    // Standard macOS icon footprint: 824 of 1024.
     let tile = CGPath(roundedRect: CGRect(x: 100, y: 100, width: 824, height: 824),
                       cornerWidth: 184, cornerHeight: 184, transform: nil)
     ctx.addPath(tile)
@@ -32,7 +30,6 @@ func draw(size: Int) -> CGImage {
     ctx.setLineWidth(6)
     ctx.strokePath()
 
-    // Cartridge shell: nearly square, with the clipped corner of an LTO cartridge at top right.
     let x0: CGFloat = 232, y0: CGFloat = 222, w: CGFloat = 560, h: CGFloat = 580, r: CGFloat = 34, cut: CGFloat = 96
     let shell = CGMutablePath()
     shell.move(to: CGPoint(x: x0 + r, y: y0))
@@ -49,14 +46,11 @@ func draw(size: Int) -> CGImage {
     ctx.setFillColor(ink)
     ctx.fillPath()
 
-    // Grip ridges on the left edge.
     ctx.setFillColor(rgb(0xFFF9EB, 0.28))
     for i in 0..<4 {
         ctx.fill(CGRect(x: x0 + 40, y: y0 + h - 150 - CGFloat(i) * 34, width: 56, height: 12))
     }
 
-    // Barcode label along the front edge, as on a real LTO cartridge: a row of coloured
-    // character blocks over the bars.
     let label = CGRect(x: x0 + 48, y: y0 + 56, width: w - 96, height: 232)
     ctx.addPath(CGPath(roundedRect: label, cornerWidth: 12, cornerHeight: 12, transform: nil))
     ctx.setFillColor(paper)
@@ -72,14 +66,13 @@ func draw(size: Int) -> CGImage {
     var bx = label.minX + inset
     ctx.setFillColor(ink)
     var i = 0
-    while bx + bars[i % bars.count] <= label.maxX - inset {      // repeat the pattern across the label
+    while bx + bars[i % bars.count] <= label.maxX - inset {
         let width = bars[i % bars.count]
         if i % 2 == 0 { ctx.fill(CGRect(x: bx, y: label.minY + inset, width: width, height: 92)) }
         bx += width + 4
         i += 1
     }
 
-    // Write-protect tab: sky, top left.
     ctx.addPath(CGPath(roundedRect: CGRect(x: x0 + 40, y: y0 + h - 76, width: 84, height: 40),
                        cornerWidth: 8, cornerHeight: 8, transform: nil))
     ctx.setFillColor(sky)

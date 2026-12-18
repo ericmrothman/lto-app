@@ -1,13 +1,9 @@
-"""TapeAlert flags and the human-readable strings built from them (sizes, health)."""
+"""TapeAlert flag table and display strings."""
 from .common import GIB
 
 
-# --------------------------------------------------------------------------- #
-# TapeAlert (T10 SSC-4 / LTO): the single source of truth for flag names.
-# MAM attribute 0x0002 holds the flags left by the drive that last loaded/unloaded
-# the tape, so every flag is history from that session, not a live drive reading.
-# --------------------------------------------------------------------------- #
-# flag: (name, T10 spec severity, catalog impact, plain-English summary)
+# MAM 0x0002: TapeAlert flags from the last load/unload session
+# flag: (name, T10 severity, catalog impact, summary)
 _MEDIA = "Problem with this tape's media or cartridge."
 _DRIVE = "Drive needed attention during the session that last used this tape."
 TAPE_ALERT_FLAGS = {
@@ -71,7 +67,7 @@ IMPACT_RANK = {"none": 0, "info": 1, "warn": 2, "bad": 3}
 
 
 def decode_tape_alert(val):
-    """MAM 0x0002 value (may be a signed SQLite int) -> list of set flags, MSB first (flag n = bit 64 - n)."""
+    """MAM 0x0002 value (may be a signed SQLite int) -> set flags, flag n = bit 64 - n."""
     if not val:
         return []
     val = int(val) & ((1 << 64) - 1)
@@ -88,7 +84,6 @@ def tape_alert_impact(flags):
 
 
 def tape_health(tape_alert, coherent):
-    """-> (flags, impact, health_ok). Informational flags alone keep a tape healthy."""
     flags = decode_tape_alert(tape_alert)
     impact = tape_alert_impact(flags)
     return flags, impact, impact in ("none", "info") and coherent != 0

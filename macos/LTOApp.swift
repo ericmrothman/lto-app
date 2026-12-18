@@ -1,11 +1,4 @@
-// LTO App.app: a native window around the catalog's local web server.
-//
-// The app owns no catalog state. It finds or starts the Python server bundled in
-// Contents/Resources/server, shows its page in a WKWebView, and adds what a browser tab
-// cannot: native open and save panels, a real menu bar (Edit menu included, so copy and
-// paste work in text fields), CSV downloads through a save panel, and a quit guard that
-// never cuts a tape job off mid-read. Python is the only writer of settings.json; every
-// catalog action goes through the page (window.ltoMenu) or the server's API.
+// WKWebView shell around the bundled Python server. Python is the only writer of settings.json.
 
 import Cocoa
 import UniformTypeIdentifiers
@@ -20,9 +13,8 @@ let serverDir = resources.appendingPathComponent("server")
 let logURL = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent("Library/Logs/LTO App/server.log")
 
-// MARK: - Small synchronous helpers (called off the main thread, except for quick menu fetches)
+// MARK: - Helpers
 
-/// Run a program, wait up to `timeout` seconds. nil if it could not start or ran too long.
 func runProgram(_ path: String, _ args: [String], timeout: TimeInterval) -> (status: Int32, output: String)? {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: path)
@@ -40,9 +32,9 @@ func runProgram(_ path: String, _ args: [String], timeout: TimeInterval) -> (sta
 }
 
 enum Probe {
-    case free                       // nothing listening
-    case foreign                    // something that is not LTO App
-    case catalog([String: Any])     // an LTO App server: its /api/ping
+    case free
+    case foreign
+    case catalog([String: Any])     // /api/ping body
 }
 
 struct HTTPResult {
@@ -86,23 +78,21 @@ func activity(_ port: Int) -> String? {
         .json?["activity"] as? String
 }
 
-// MARK: - The server: adopt the one on the port, replace an idle one from another build, or start ours
+// MARK: - Server
 
 final class ServerManager {
     let buildID: String
     private(set) var port = firstPort
-    private(set) var owned = false          // we started it (or replaced another build's): stop it on quit
-    private(set) var note: String?          // shown as the window subtitle
+    private(set) var owned = false
+    private(set) var note: String?
     private var process: Process?
-    private var lifeline: Pipe?             // the server's stdin; it stops (once idle) when this closes
+    private var lifeline: Pipe?             // server stdin. Server exits once idle after EOF.
 
     init() {
         let id = try? String(contentsOf: resources.appendingPathComponent("build-id"), encoding: .utf8)
         buildID = id?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
-    /// Blocking: returns the port of a running catalog server, or nil. `onSlowStart` runs once on the
-    /// main queue when our own server takes more than a few seconds to open its catalog (a migration).
     func start(onSlowStart: (() -> Void)? = nil) -> Int? {
         for p in firstPort...lastPort {
             switch probe(p) {
@@ -131,8 +121,7 @@ final class ServerManager {
         return p
     }
 
-    /// Ask an idle server from another build to stop, and wait for the port to free up. A server without
-    /// /api/shutdown (404/405) gets SIGTERM instead, which it handles by stopping cleanly; only when idle.
+    // Older servers without /api/shutdown get SIGTERM, only when idle.
     private func replace(_ p: Int, ping: [String: Any]) -> Bool {
         let r = http("POST", port: p, path: "/api/shutdown")
         if r.status == 404 || r.status == 405, let pid = ping["pid"] as? Int, activity(p) == "idle" {
@@ -147,9 +136,8 @@ final class ServerManager {
         return false
     }
 
-    /// The server opens (and may migrate) the catalog before it binds the port, which can take minutes
-    /// on a large catalog. A live process with the port still refused means "still opening": keep
-    /// waiting. Killing it there would roll the migration back and start it again on the next port.
+    // The server migrates the catalog before binding the port, which can take minutes.
+    // Killing it while the port is refused would roll the migration back.
     private func spawn(on p: Int, onSlowStart: (() -> Void)? = nil) -> Bool {
         let fm = FileManager.default
         try? fm.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -159,7 +147,7 @@ final class ServerManager {
         let proc = Process()
         let pipe = Pipe()
         proc.executableURL = URL(fileURLWithPath: python)
-        // -B: never write __pycache__ into the signed bundle. -E -s: ignore the user's Python setup.
+        // -B: no __pycache__ in the signed bundle. -E -s: ignore user Python env and site-packages.
         proc.arguments = ["-B", "-E", "-s", serverDir.appendingPathComponent("lto_web.py").path,
                           "--port", String(p), "--stdin-lifeline"]
         proc.currentDirectoryURL = fm.homeDirectoryForCurrentUser
@@ -170,7 +158,7 @@ final class ServerManager {
         let started = Date()
         var slowNoted = false
         var foreignSince: Date?
-        while proc.isRunning {                               // exits early: lost a race for the port
+        while proc.isRunning {                               // exits early if it lost the port race
             switch probe(p) {
             case .catalog:
                 process = proc
@@ -178,10 +166,10 @@ final class ServerManager {
                 owned = true
                 port = p
                 return true
-            case .foreign:                                   // something else answers: give up after 15 s
+            case .foreign:
                 if foreignSince == nil { foreignSince = Date() }
                 if Date().timeIntervalSince(foreignSince!) > 15 { proc.terminate(); return false }
-            case .free:                                      // still opening the catalog
+            case .free:                                      // still opening or migrating the catalog
                 foreignSince = nil
             }
             let waited = Date().timeIntervalSince(started)
@@ -195,9 +183,7 @@ final class ServerManager {
         return false
     }
 
-    /// Quit: stop the server we own, if idle; the lifeline stops it later otherwise. Only when the
-    /// server on the port is still our process: a catalog switch re-execs in place (same PID), but
-    /// another app that took the port over after ours exited has a different PID and is left alone.
+    // PID check: a catalog switch re-execs in place. A different PID means another app owns the port.
     func stopOwned() {
         guard owned, let proc = process, proc.isRunning,
               case .catalog(let ping) = probe(port),
@@ -208,9 +194,6 @@ final class ServerManager {
 
 // MARK: - App
 
-/// The page's web view without the browser-only parts of its context menu (Reload, Back, Forward,
-/// Open Link, Download…). Copy, Paste, Look Up and Inspect Element stay. Matched by raw identifier, so
-/// an identifier this WebKit doesn't use simply removes nothing.
 final class CatalogWebView: WKWebView {
     static let browserOnly: Set<String> = [
         "WKMenuItemIdentifierReload", "WKMenuItemIdentifierGoBack", "WKMenuItemIdentifierGoForward",
@@ -224,7 +207,6 @@ final class CatalogWebView: WKWebView {
         for item in menu.items where CatalogWebView.browserOnly.contains(item.identifier?.rawValue ?? "") {
             menu.removeItem(item)
         }
-        // Tidy separators left at the ends or doubled up by the removals.
         var lastWasSeparator = true
         for item in menu.items {
             if item.isSeparatorItem && lastWasSeparator { menu.removeItem(item) } else { lastWasSeparator = item.isSeparatorItem }
@@ -242,7 +224,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var port: Int?
     var titleObservation: NSKeyValueObservation?
     var recentMenu = NSMenu(title: "Open Recent")
-    var recentItems: [[String: Any]] = []   // catalog.recent, pushed by the page on every setCatalog
+    var recentItems: [[String: Any]] = []   // catalog.recent, pushed by the page on setCatalog
     var quitting = false
 
     var baseURL: URL? { port.map { URL(string: "http://127.0.0.1:\($0)/")! } }
@@ -258,12 +240,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         return true
     }
 
-    // MARK: Window
+    // MARK: - Window
 
     func buildWindow() {
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()          // localStorage lives per bundle id: never change it
-        config.preferences.setValue(true, forKey: "developerExtrasEnabled")   // right-click > Inspect Element
+        config.websiteDataStore = .default()          // localStorage is keyed by bundle id
+        config.preferences.setValue(true, forKey: "developerExtrasEnabled")
         config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "lto")
         webView = CatalogWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = self
@@ -295,7 +277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         """
     }
 
-    // MARK: Startup
+    // MARK: - Startup
 
     func preflightThenStart() {
         while !pythonReady() {
@@ -319,8 +301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
     }
 
-    /// Without the Command Line Tools, /usr/bin/python3 is a stub that pops up an installer.
-    /// Check where xcode-select points first, so a missing install never hangs or surprises.
+    // Without the CLT, /usr/bin/python3 is a stub that opens an installer dialog. Check xcode-select -p first.
     func pythonReady() -> Bool {
         guard let sel = runProgram("/usr/bin/xcode-select", ["-p"], timeout: 5), sel.status == 0 else { return false }
         let dev = sel.output.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -352,7 +333,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
     }
 
-    // MARK: Menus
+    // MARK: - Menus
 
     func buildMenus() {
         let main = NSMenu()
@@ -422,7 +403,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         NSApp.windowsMenu = windowMenu
     }
 
-    /// Catalog actions run in the page, which asks the server; the window comes forward first.
     func menu(_ action: String, _ arg: String? = nil) {
         window.makeKeyAndOrderFront(nil)
         let a = jsString(action), v = arg.map(jsString) ?? "undefined"
@@ -444,15 +424,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     @objc func openInBrowser() { if let u = baseURL { NSWorkspace.shared.open(u) } }
     @objc func showLog() { NSWorkspace.shared.activateFileViewerSelecting([logURL]) }
 
-    /// Recent items have no shortcuts: tell AppKit so, or it fills the menu on every unhandled Cmd-key.
+    // Otherwise AppKit calls menuNeedsUpdate on every unhandled Cmd-key.
     func menuHasKeyEquivalent(_ menu: NSMenu, for event: NSEvent,
                               target: AutoreleasingUnsafeMutablePointer<AnyObject?>,
                               action: UnsafeMutablePointer<Selector?>) -> Bool {
         false
     }
 
-    /// Open Recent comes from the list the page last pushed (Python computes names and "exists"), so
-    /// opening the menu does no I/O at all: no HTTP, no fileExists on a sleeping network volume.
+    // Built from recentItems only. No HTTP or fileExists on the main thread.
     func menuNeedsUpdate(_ m: NSMenu) {
         guard m === recentMenu else { return }
         m.removeAllItems()
@@ -470,7 +449,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         if m.items.isEmpty { m.addItem(NSMenuItem(title: "No Recent Catalogs", action: nil, keyEquivalent: "")) }
     }
 
-    // MARK: Native panels for the page (window.webkit.messageHandlers.lto)
+    // MARK: - Panels
 
     func userContentController(_ ucc: WKUserContentController, didReceive message: WKScriptMessage,
                                replyHandler: @escaping (Any?, String?) -> Void) {
@@ -528,7 +507,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
     }
 
-    // MARK: Navigation: only this server's pages; everything else opens in the default browser
+    // MARK: - Navigation
 
     func isLocal(_ url: URL) -> Bool {
         url.scheme == "http" && url.host == "127.0.0.1" && url.port == port
@@ -540,7 +519,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         if isLocal(url) { return decisionHandler(action.shouldPerformDownload ? .download : .allow) }
         if url.absoluteString == "about:blank" { return decisionHandler(.allow) }
         if ["http", "https", "mailto"].contains(url.scheme ?? "") { NSWorkspace.shared.open(url) }
-        decisionHandler(.cancel)          // file:// from a Finder drop, and anything else
+        decisionHandler(.cancel)          // includes file:// from a Finder drop
     }
 
     func webView(_ wv: WKWebView, decidePolicyFor response: WKNavigationResponse,
@@ -562,7 +541,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         reloadPage()
     }
 
-    // MARK: Downloads (Export CSV): a save panel, then a quiet subtitle while it streams
+    // MARK: - Downloads
 
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
                   suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
@@ -571,7 +550,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
         panel.beginSheetModal(for: window) { r in
             guard r == .OK, let url = panel.url else { return completionHandler(nil) }
-            try? FileManager.default.removeItem(at: url)      // the panel already asked to replace it
+            try? FileManager.default.removeItem(at: url)      // save panel already confirmed replace
             self.window.subtitle = "Saving \(url.lastPathComponent)…"
             completionHandler(url)
         }
@@ -589,7 +568,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         a.beginSheetModal(for: window, completionHandler: nil)
     }
 
-    // MARK: alert() / confirm() from the page, as sheets
+    // MARK: - Alerts
 
     func webView(_ wv: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
@@ -615,7 +594,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         return nil
     }
 
-    // MARK: Quit guard: never cut a tape job off mid-read
+    // MARK: - Termination
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !quitting, let p = port else { return .terminateNow }
@@ -646,7 +625,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let a = NSAlert()
         switch act {
         case "scanning":
-            // A plain scan can't be stopped (the server ignores stop for it), and it is short.
+            // The server ignores stop during a plain scan.
             a.messageText = "A tape scan is running. Quit when it finishes?"
             a.informativeText = "Reading a tape index only takes a few seconds."
             a.addButton(withTitle: "Quit When Done")
@@ -666,8 +645,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
     }
 
-    /// A small sheet while the job winds down. "Quit Now" never kills anything: the server keeps
-    /// running on its lifeline until idle, so the job finishes its current step safely on its own.
+    // Quit Now exits the app only. The server keeps running until idle, then exits on stdin EOF.
     func showStopping(port p: Int, act: String) {
         let a = NSAlert()
         switch act {
@@ -697,10 +675,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             }
         }
         a.beginSheetModal(for: window) { _ in
-            guard !finished else { return }       // ended by the timer: finishQuit is already running
+            guard !finished else { return }       // timer path already called finishQuit
             finished = true
             timer.invalidate()
-            NSApp.reply(toApplicationShouldTerminate: true)    // Quit Now: the server finishes on its own
+            NSApp.reply(toApplicationShouldTerminate: true)
         }
     }
 }

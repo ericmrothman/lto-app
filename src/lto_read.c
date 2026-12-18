@@ -1,24 +1,10 @@
 /*
- * lto_read — thin, stateless, one-operation-per-run SCSI CLI for an LTO tape
- * drive on macOS (SCSITaskLib user client).
- *
- * Every subcommand prints exactly one JSON object on stdout.
- * All CDBs are read-only (INQUIRY, TEST UNIT READY, READ POSITION, READ ATTRIBUTE,
- * MODE SENSE, LOG SENSE, REWIND, LOCATE, SPACE, READ) EXCEPT the explicit `unload`
- * subcommand (LOAD/UNLOAD with Load=0). lto_scsi.h enforces that list at run time:
- * any other opcode aborts the process before it reaches the drive.
- * bru-scan and extract are the long-running subcommands: they stream progress
- * lines and end with a {"type":"done"} line (see cmd_bru_scan, cmd_extract).
- * extract --verify-only reads and hashes (MD5 + XXH64) without writing a byte to disk.
- * LTO_SIM_TAPE=<dir> runs every subcommand against the simulator in lto_sim.h.
- *
- * Exit codes: 0 ok, 1 command-level failure (see JSON), 2 usage,
- *             3 device open failure, 128+signal forced interrupt.
+ * lto_read: one-operation-per-run SCSI CLI for an LTO drive. Prints one JSON object per run.
+ * bru-scan and extract stream NDJSON progress lines ending in {"type":"done"}.
+ * Exit codes: 0 ok, 1 command failure (see JSON), 2 usage, 3 device open failure,
+ *             128+signal forced interrupt.
  */
 #include "lto_scsi.h"
-/* ------------------------------------------------------------------ */
-/* Subcommands                                                         */
-/* ------------------------------------------------------------------ */
 static int cmd_status(double timeout_s)
 {
     uint8_t inq[96], vpd[256];
@@ -212,9 +198,8 @@ static int cmd_mam(int partition)
     return 0;
 }
 
-/* Polite background poll: one TUR, and if ready one READ ATTRIBUTE for 0x0401, one LOG SENSE 0x31
- * (live free space) and one MODE SENSE header (write protect). No sleeps, no READ POSITION, no sleep
- * assertion; main() releases the drive right after. */
+/* One TUR, then if ready READ ATTRIBUTE 0x0401, LOG SENSE 0x31 and the MODE SENSE header.
+ * No sleeps, no READ POSITION. */
 static int cmd_probe(void)
 {
     scsi_result t, m;
@@ -236,9 +221,9 @@ static int cmd_probe(void)
         const uint8_t *b = g_buf;
         if (is_good(&m) && be32(b) >= 5 && be16(b + 4) == 0x0401) {
             size_t len = be16(b + 7);
-            size_t room = (size_t)be32(b) - 5;              /* value bytes after the 5-byte header */
+            size_t room = (size_t)be32(b) - 5;
             if (room > 512 - 9) room = 512 - 9;
-            if (len > room) len = 0;                        /* malformed: ignore */
+            if (len > room) len = 0;
             if (len > sizeof serial - 1) len = sizeof serial - 1;
             const uint8_t *v = b + 9;
             while (len && *v == ' ') { v++; len--; }
@@ -310,11 +295,10 @@ static int cmd_unload(void)
     return ok ? 0 : 1;
 }
 
-/* One variable-length READ(6), SILI=1. Classifies the outcome and derives the true byte count. */
 typedef struct {
     scsi_result r;
     const char *result;   /* data | filemark | eod | eom | overlength | error */
-    uint64_t bytes;       /* bytes valid in g_buf */
+    uint64_t bytes;
     int64_t block_len;    /* actual block length when known (overlength: > requested) */
     const char *bytes_source;
 } read_t;
@@ -452,24 +436,17 @@ static int cmd_read_to_fm(uint32_t bufsize, const char *out)
     return ok ? 0 : 1;
 }
 
-/* ------------------------------------------------------------------ */
-/* bru-scan: walk every 2048-byte BRU PE block from BOP to EOD.        */
-/*                                                                    */
-/* Every block carries an ASCII-hex header (space padded, NUL = end):  */
-/*   0x088 blk_num  0x090 file_blk  0x098 arch_ts  0x0A0 bufsize       */
-/*   0x0B0 magic: 1234 archive header, 2345 file/dir header,           */
-/*                3456 file data, 6789 xattr/ACL, 4567 trailer         */
-/*   0x0B4 volume_num (0 = first tape)                                 */
-/*   0x0C4 file_seq  0x0DC data_len (payload bytes in this block)      */
-/* 2345 blocks add: 0x000 path (128 B), 0x180 mode, 0x1B8 size low     */
-/*   32 bits, 0x1C8 mtime, 0x278 size high 32 bits.                    */
-/* 1234 blocks add: 0x1D0 archive label.                               */
-/* Writes one NDJSON record per file/dir and per archive to --out.     */
-/* Stdout: progress lines every ~2 s, then one {"type":"done"} line.   */
-/* ------------------------------------------------------------------ */
+/*
+ * BRU PE 2048-byte block header, ASCII hex, space padded, NUL ends a field:
+ *   0x088 blk_num  0x090 file_blk  0x098 arch_ts  0x0A0 bufsize  0x0B4 volume_num (0 = first tape)
+ *   0x0B0 magic: 1234 archive, 2345 file/dir, 3456 data, 6789 xattr/ACL, 4567 trailer
+ *   0x0C4 file_seq  0x0DC data_len
+ * 2345 adds 0x000 path (128 B), 0x180 mode, 0x1B8 size lo32, 0x1C8 mtime, 0x278 size hi32.
+ * 1234 adds 0x1D0 archive label.
+ */
 #define BRU_BLK 2048u
 
-/* Space-padded ASCII hex; stops at the first NUL or trailing space. Returns 0 if not hex. */
+/* Space-padded ASCII hex, ends at NUL or trailing space. Returns 0 if not hex. */
 static int bru_hex(const uint8_t *p, size_t n, uint64_t *out)
 {
     size_t i = 0;
@@ -482,7 +459,7 @@ static int bru_hex(const uint8_t *p, size_t n, uint64_t *out)
         if (d < 0) return 0;
         v = (v << 4) | (uint64_t)d;
     }
-    for (; i < n; i++) if (p[i] && p[i] != ' ') return 0;   /* junk after the number */
+    for (; i < n; i++) if (p[i] && p[i] != ' ') return 0;
     *out = v;
     return 1;
 }
@@ -491,17 +468,14 @@ static uint64_t bru_hexd(const uint8_t *p, size_t n) { uint64_t v = 0; return br
 
 typedef struct {
     FILE *out, *lp;
-    /* current file/dir record */
     int have_file, long_path, is_dir, continued;   /* continued: header is on an earlier tape */
     uint8_t path[128]; size_t path_len;
     uint64_t mode, header_size, measured, xattr_bytes, mtime, start_block, file_seq, file_blk;
-    /* current archive */
     int archive_idx, in_archive, implicit;
     uint64_t arch_ts, expect_blk, arch_entries;
     uint8_t label[64]; size_t label_len;
-    /* totals */
     uint64_t blocks, files, dirs, archives, terminated, gaps, long_paths, bad_blocks, orphan_blocks;
-    int unterminated;          /* an archive ran into EOD/EOM/stop without its 4567 trailer */
+    int unterminated;
 } bru_t;
 
 static void bru_flush_file(bru_t *s, int truncated)
@@ -509,7 +483,7 @@ static void bru_flush_file(bru_t *s, int truncated)
     if (!s->have_file) return;
     s->have_file = 0;
     if (s->continued) {
-        if (s->measured == 0) return;            /* only xattr/ACL blocks of a file from the last tape */
+        if (s->measured == 0) return;
         s->arch_entries++;
         s->files++;
     }
@@ -535,7 +509,7 @@ static void bru_flush_file(bru_t *s, int truncated)
     g_jout = NULL;
 }
 
-/* Path from bytes 0..127 of a 2345/3456/6789 block; a path with no NUL is cut at 128 bytes. */
+/* Path at bytes 0..127 of a 2345/3456/6789 block. No NUL: cut at 128 bytes. */
 static void bru_set_path(bru_t *s, const uint8_t *b)
 {
     const uint8_t *z = memchr(b, 0, 128);
@@ -570,7 +544,7 @@ static void bru_end_archive(bru_t *s, int terminated)
 
 static void bru_begin_archive(bru_t *s, const uint8_t *b, int implicit)
 {
-    bru_end_archive(s, 0);           /* a new header while one is open: the old one never finished */
+    bru_end_archive(s, 0);
     s->archive_idx++;
     s->in_archive = 1; s->implicit = implicit; s->arch_entries = 0;
     s->archives++;
@@ -603,8 +577,8 @@ static void bru_block(bru_t *s, const uint8_t *b)
     uint64_t ts;
     int new_ts = bru_hex(b + 0x98, 8, &ts) && ts != s->arch_ts;
     if (!s->in_archive) {
-        if (s->archive_idx >= 0 && !new_ts) { s->bad_blocks++; return; }   /* stray block after a trailer */
-        bru_begin_archive(s, b, 1);  /* tape starts mid-archive, or an appended archive lost its 1234 */
+        if (s->archive_idx >= 0 && !new_ts) { s->bad_blocks++; return; }
+        bru_begin_archive(s, b, 1);
         s->expect_blk = blk;
         if (s->archive_idx > 0) s->gaps++;
     } else if (new_ts) {
@@ -613,11 +587,11 @@ static void bru_block(bru_t *s, const uint8_t *b)
         s->expect_blk = blk;
         s->gaps++;
     }
-    if (blk != s->expect_blk) s->gaps++;            /* resync on this valid header */
+    if (blk != s->expect_blk) s->gaps++;
     s->expect_blk = blk + 1;
 
     uint64_t seq = bru_hexd(b + 0xC4, 8), len = bru_hexd(b + 0xDC, 4);
-    if (len > BRU_BLK) len = 0;                      /* nonsense length: do not count it */
+    if (len > BRU_BLK) len = 0;
 
     if (!memcmp(m, "2345", 4)) {
         bru_flush_file(s, 0);
@@ -648,9 +622,9 @@ static void bru_block(bru_t *s, const uint8_t *b)
             s->mode = s->header_size = s->mtime = 0;
             s->measured = s->xattr_bytes = 0;
         }
-        if (!s->have_file || seq != s->file_seq) { s->orphan_blocks++; return; }   /* its header was lost */
+        if (!s->have_file || seq != s->file_seq) { s->orphan_blocks++; return; }
         if (m[0] == '3') s->measured += len; else s->xattr_bytes += len;
-    } else {                                         /* 4567 trailer */
+    } else {
         bru_end_archive(s, 1);
     }
 }
@@ -673,7 +647,6 @@ static void bru_progress(const bru_t *s, uint64_t bytes, double t0, double *tlas
     JC(); jend();
     *tlast = t; *blast = bytes;
 }
-
 
 static int cmd_bru_scan(uint32_t bufsize, const char *out, const char *from_file, const char *lp_path)
 {
@@ -726,16 +699,16 @@ static int cmd_bru_scan(uint32_t bufsize, const char *out, const char *from_file
             consecutive_fm = 0;
         }
         if (now_s() - tlast >= 2.0) {
-            errno = 0;   /* a full disk must stop the scan now, not after hours of tape reading */
+            errno = 0;   /* flush every 2 s so ENOSPC stops the scan early */
             if (fflush(s.out) != 0 || ferror(s.out)) { werr = errno ? errno : EIO; stop = "write_error"; break; }
             bru_progress(&s, bytes, t0, &tlast, &blast);
         }
         if (!strcmp(res, "data")) continue;
         if (!strcmp(res, "filemark")) {
             if (++consecutive_fm >= 2) { stop = "double_filemark"; break; }
-            continue;                    /* another archive may follow */
+            continue;
         }
-        stop = res;                      /* eod | eom | overlength | error */
+        stop = res;
         break;
     }
     int stopped = !strcmp(stop, "interrupted");
@@ -781,28 +754,21 @@ static int cmd_bru_scan(uint32_t bufsize, const char *out, const char *from_file
     return ok ? 0 : 1;
 }
 
-/* ------------------------------------------------------------------ */
-/* extract: restore files named by a plan into <stage_dir>/<id>.        */
-/*                                                                    */
-/* Read-only: REWIND, LOCATE(16), SPACE(6) filemarks, READ POSITION,   */
-/* READ(6). Never rewinds on stop; the caller rewinds or ejects.       */
-/* Plan (one item per line, numbers in decimal):                       */
-/*   LTFS <blocksize>                                                  */
-/*   E <id> <partition> <start_block> <byte_offset> <byte_count>       */
-/*     <file_offset> <file_len>        one line per extent             */
-/* or                                                                  */
-/*   BRU <bufsize> <vol_first_block>                                   */
-/*   B <id> <archive_idx> <start_block> <continued> <path_hex | ->     */
-/* Stdout: {"type":"file"} per finished file, {"type":"progress"}      */
-/* every ~2 s, then one {"type":"done"} line.                          */
-/* ------------------------------------------------------------------ */
+/*
+ * extract plan, one item per line, decimal:
+ *   LTFS <blocksize>
+ *   E <id> <partition> <start_block> <byte_offset> <byte_count> <file_offset> <file_len>
+ * or
+ *   BRU <bufsize> <vol_first_block>
+ *   B <id> <archive_idx> <start_block> <continued> <path_hex | ->
+ * Never rewinds on stop. The caller rewinds or ejects.
+ */
 
 #define SEEK_THROUGH (256ull * MIB)     /* read through gaps up to this size instead of LOCATE */
 
-/* One position-tracking reader over the drive, or over a raw dump (--from-file) for offline tests. */
 typedef struct {
     int fd;                    /* >= 0: --from-file */
-    uint32_t rec;              /* record size (from-file record emulation; drive READ size floor) */
+    uint32_t rec;              /* record size: from-file emulation and the drive READ size floor */
     int pos_valid;
     uint32_t part;
     uint64_t blk;              /* logical object number of the next record */
@@ -846,7 +812,6 @@ static int rd_rewind(rd_t *d)
     return 0;
 }
 
-/* SPACE forward over n filemarks, then READ POSITION. */
 static int rd_space_fm(rd_t *d, uint32_t n)
 {
     if (d->fd >= 0) { snprintf(d->err, sizeof d->err, "a raw dump has no filemarks (archive_idx > 0)"); return -1; }
@@ -861,7 +826,6 @@ static int rd_space_fm(rd_t *d, uint32_t n)
     return 0;
 }
 
-/* Read the next record into g_buf. Returns data | filemark | eod | eom | error; *n = bytes. */
 static const char *rd_next(rd_t *d, uint64_t *n)
 {
     *n = 0;
@@ -897,18 +861,17 @@ static int rd_seek(rd_t *d, int part, uint64_t blk, uint64_t rec_bytes)
 {
     if (d->pos_valid && (part < 0 || (uint32_t)part == d->part) && blk >= d->blk &&
         (blk - d->blk) * rec_bytes <= SEEK_THROUGH) {
-        while (d->blk < blk) {                     /* read through: cheaper than a LOCATE */
+        while (d->blk < blk) {
             if (g_sigcount) { snprintf(d->err, sizeof d->err, "stopped"); return -1; }
             uint64_t n; const char *res = rd_next(d, &n);
             if (!strcmp(res, "error")) return -1;
-            if (strcmp(res, "data") != 0 && strcmp(res, "filemark") != 0) break;  /* eod: let LOCATE decide */
+            if (strcmp(res, "data") != 0 && strcmp(res, "filemark") != 0) break;
         }
         if (d->blk == blk) return 0;
     }
     return rd_locate(d, part, blk);
 }
 
-/* ---- shared reporting ---- */
 typedef struct {
     double t0, tlast;
     uint64_t blast, written;
@@ -1001,7 +964,6 @@ static int stage_rehash(const char *dir, int64_t id, char hex[33], char xxh[17])
     return 0;
 }
 
-/* ---- plan ---- */
 typedef struct {
     int64_t id;
     uint64_t file_len;
@@ -1021,7 +983,7 @@ typedef struct {
 
 typedef struct {
     int ltfs;
-    uint64_t rec;               /* LTFS blocksize or BRU bufsize */
+    uint64_t rec;
     uint64_t vol_first;
     xfile_t *f; size_t nf, cf;
     xext_t *e; size_t ne, ce;
@@ -1047,7 +1009,6 @@ static int hexval(int c)
     return -1;
 }
 
-/* Returns NULL or an error message (static buffer). */
 static const char *plan_load(const char *path, plan_t *p)
 {
     static char msg[256];
@@ -1082,7 +1043,7 @@ static const char *plan_load(const char *path, plan_t *p)
             }
             int fi = -1;
             if (id == last_file_id) fi = last_file;
-            else {                                  /* rare: a split file */
+            else {
                 for (size_t i = 0; i < p->nf; i++)
                     if (p->f[i].id == id) { fi = (int)i; break; }
             }
@@ -1133,18 +1094,17 @@ static const char *plan_load(const char *path, plan_t *p)
     return err;
 }
 
-/* ---- LTFS: extents, streamed in partition/block order ---- */
 typedef struct { int valid; uint32_t part; uint64_t blk, len; } cache_t;
 
-/* stage == NULL: verify only. Nothing is written to disk; holes and a short tail hash as zeros, and a file
- * whose extents run backwards (never written by LTO App) fails instead of being re-read from disk. */
+/* stage == NULL: verify only. Holes and a short tail hash as zeros. Backward extents fail
+ * (LTO App never writes them, and there is no staged file to re-read). */
 static void ltfs_finish(plan_t *p, xfile_t *f, const char *stage, xstat_t *x)
 {
     if (f->done) return;
     f->done = 1;
     char hex[33] = "", xxh[17] = "";
     if (!f->err[0]) {
-        if (!f->created) {            /* never written: a file with zero-length extents only */
+        if (!f->created) {
             if (stage) {
                 int fd = stage_open(stage, f->id, 1);
                 if (fd < 0 || ftruncate(fd, (off_t)f->file_len) < 0)
@@ -1159,7 +1119,7 @@ static void ltfs_finish(plan_t *p, xfile_t *f, const char *stage, xstat_t *x)
             else if (stage_rehash(stage, f->id, hex, xxh) < 0)
                 snprintf(f->err, sizeof f->err, "re-hash: %s", strerror(errno));
         } else if (!f->err[0]) {
-            if (f->md5_off < f->file_len) hash2_zeros(&f->h, f->file_len - f->md5_off);   /* sparse tail */
+            if (f->md5_off < f->file_len) hash2_zeros(&f->h, f->file_len - f->md5_off);
             hash2_final(&f->h, hex, xxh);
         }
     }
@@ -1198,7 +1158,7 @@ static int extract_ltfs(plan_t *p, const char *stage, rd_t *d, xstat_t *x, char 
             if (g_sigcount) { if (fd >= 0) close(fd); return 1; }
             uint64_t n = 0;
             if (c.valid && c.part == (uint32_t)e->part && c.blk == blk) {
-                n = c.len;                                  /* record already in g_buf */
+                n = c.len;
             } else {
                 if (!(d->pos_valid && d->part == (uint32_t)e->part && d->blk == blk)) {
                     if (rd_seek(d, e->part, blk, p->rec) < 0) {
@@ -1232,12 +1192,11 @@ static int extract_ltfs(plan_t *p, const char *stage, rd_t *d, xstat_t *x, char 
             }
             uint64_t take = n - off < need ? n - off : need;
             if (fd >= 0 && write_at(fd, g_buf + off, (size_t)take, (off_t)foff) < 0) {
-                /* disk full: stop now */
                 snprintf(fatal, fatal_n, "writing the restored file failed: %s", strerror(errno));
                 close(fd); stage_unlink(stage, f->id);
                 return -1;
             }
-            if (!f->rehash && foff > f->md5_off) {           /* a hole reads as zeros */
+            if (!f->rehash && foff > f->md5_off) {
                 hash2_zeros(&f->h, foff - f->md5_off);
                 f->md5_off = foff;
             }
@@ -1258,10 +1217,9 @@ static int extract_ltfs(plan_t *p, const char *stage, rd_t *d, xstat_t *x, char 
     return 0;
 }
 
-/* ---- BRU: one file at a time, verified block by block ---- */
 typedef struct {
     int valid; uint64_t nblk, first;   /* record in g_buf: blocks and blk_num of block 0 */
-    uint64_t cur;                      /* cursor: block index within the record */
+    uint64_t cur;
 } brec_t;
 
 static int bru_known(const uint8_t *b)
@@ -1299,7 +1257,6 @@ static const char *brec_read(rd_t *d, brec_t *r)
 
 typedef struct { int arch; uint64_t base_rec, base_blk; } barch_t;
 
-/* Put the cursor on block `target` of archive `arch`. Returns 0, or -1 with d->err set. */
 static int bru_seek(plan_t *p, rd_t *d, brec_t *r, barch_t *a, int arch, uint64_t target)
 {
     uint64_t bpr = p->rec / BRU_BLK;
@@ -1327,7 +1284,7 @@ static int bru_seek(plan_t *p, rd_t *d, brec_t *r, barch_t *a, int arch, uint64_
     }
 
     uint64_t est = a->base_rec + (target - a->base_blk) / bpr;
-    for (int tries = 0; tries < 3; tries++) {           /* first try + up to 2 corrections */
+    for (int tries = 0; tries < 3; tries++) {
         if (g_sigcount) { snprintf(d->err, sizeof d->err, "stopped"); return -1; }
         if (rd_seek(d, -1, est, p->rec) < 0) return -1;
         const char *res = brec_read(d, r);
@@ -1344,7 +1301,6 @@ static int bru_seek(plan_t *p, rd_t *d, brec_t *r, barch_t *a, int arch, uint64_
         if ((int64_t)est + delta < 0) break;
         est = (uint64_t)((int64_t)est + delta);
     }
-    /* last resort: read forward from where we are */
     while (r->valid && target >= r->first + r->nblk && (target - r->first) * BRU_BLK <= SEEK_THROUGH) {
         if (g_sigcount) { snprintf(d->err, sizeof d->err, "stopped"); return -1; }
         const char *res = brec_read(d, r);
@@ -1356,7 +1312,6 @@ static int bru_seek(plan_t *p, rd_t *d, brec_t *r, barch_t *a, int arch, uint64_
     return -1;
 }
 
-/* Path at 0x000 (NUL-terminated within 128 bytes) equals the plan's path? */
 static int bru_path_ok(const xbru_t *f, const uint8_t *b)
 {
     if (!f->check_path) return 1;
@@ -1392,8 +1347,8 @@ static int extract_bru(plan_t *p, const char *stage, rd_t *d, xstat_t *x, char *
         {
             const uint8_t *b = g_buf + r.cur * BRU_BLK;
             uint64_t blk = 0, seq = 0, len = 0;
-            /* A file continued from an earlier tape may resume on an xattr/ACL block (6789)
-             * before its data blocks (3456): accept either, and never write a 6789 payload. */
+            /* A continued file may resume on a 6789 xattr/ACL block before its 3456 data.
+             * Accept either. 6789 payloads are never written. */
             const char *want = f->continued ? "3456" : "2345";
             int xattr_start = f->continued && !memcmp(b + 0xB0, "6789", 4);
             if ((memcmp(b + 0xB0, want, 4) != 0 && !xattr_start) || !bru_hex(b + 0x88, 8, &blk) || blk != f->start) {
@@ -1428,7 +1383,7 @@ static int extract_bru(plan_t *p, const char *stage, rd_t *d, xstat_t *x, char *
                     const char *res = brec_read(d, &r);
                     if (!strcmp(res, "error")) { snprintf(err, sizeof err, "%s", d->err); break; }
                     if (!strcmp(res, "junk")) { end = "padding"; break; }
-                    if (strcmp(res, "data") != 0) { end = res; break; }       /* filemark | eod | eom */
+                    if (strcmp(res, "data") != 0) { end = res; break; }
                 }
                 b = g_buf + r.cur * BRU_BLK;
                 if (!bru_known(b)) { end = "padding"; break; }
@@ -1447,7 +1402,7 @@ static int extract_bru(plan_t *p, const char *stage, rd_t *d, xstat_t *x, char *
                     break;
                 }
                 expect++;
-                if (!memcmp(b + 0xB0, "6789", 4)) continue;            /* xattr/ACL block */
+                if (!memcmp(b + 0xB0, "6789", 4)) continue;
                 len = bru_hexd(b + 0xDC, 4);
                 if (len > 0x700) {
                     snprintf(err, sizeof err, "bad data length %" PRIu64 " at block %" PRIu64, len, blk);
@@ -1461,8 +1416,8 @@ static int extract_bru(plan_t *p, const char *stage, rd_t *d, xstat_t *x, char *
         }
         if (!err[0]) {
             int tape_end = !strcmp(end, "filemark") || !strcmp(end, "eod") || !strcmp(end, "eom");
-            /* A header size can be 0 for a file with data (seen on real tapes), so a size
-             * difference is reported (expected_size) and judged by the caller, not failed here. */
+            /* Header size can be 0 for a file with data (seen on real tapes).
+             * The caller judges expected_size. */
             truncated = tape_end && (f->continued || expected <= 0 || written < (uint64_t)expected);
         }
         goto done;
@@ -1480,7 +1435,7 @@ static int extract_bru(plan_t *p, const char *stage, rd_t *d, xstat_t *x, char *
     return 0;
 }
 
-/* stage == NULL: --verify-only (LTFS plans only): read and hash, write nothing. */
+/* stage == NULL: --verify-only, LTFS plans only. */
 static int cmd_extract(const char *plan_path, const char *stage, const char *from_file)
 {
     plan_t p;
@@ -1538,9 +1493,6 @@ static int cmd_extract(const char *plan_path, const char *stage, const char *fro
     return ok ? 0 : 1;
 }
 
-/* ------------------------------------------------------------------ */
-/* CLI                                                                 */
-/* ------------------------------------------------------------------ */
 static void usage_json(const char *msg)
 {
     JO(NULL);
@@ -1646,7 +1598,7 @@ int main(int argc, char **argv)
     }
     g_buf = mem; memset(g_buf, 0, g_buflen);
 
-    if (from_file) {                 /* offline: parse a raw dump, never touch the drive */
+    if (from_file) {
         int rc = !strcmp(sub, "extract") ? cmd_extract(plan, verify_only ? NULL : stage, from_file)
                                          : cmd_bru_scan((uint32_t)bufsize, out, from_file, lp_dump);
         free(g_buf);

@@ -1,16 +1,10 @@
-"""Pure parsers for BRU PE tape headers: block 0 of a first tape and of a continuation volume."""
+"""Parsers for BRU PE block 0 (first tape and continuation volume)."""
 import datetime as dt
 import re
 
 
-# --------------------------------------------------------------------------- #
-# BRU PE volume header (block 0). Fixed-width layout verified on a BRU PE tape:
-#   0x80..0xAF  six 8-byte space-padded hex fields (0x98 = write time, 0xA0 = buffer size)
-#   0xB0..0xB3  magic '1234'
-#   0x1D0       archive label (-L), NUL-terminated
-#   0x210/0x219/0x222/0x234  9-byte slots: OS, host, OS release, arch
-#   0x2A1       command line, NUL-terminated
-# --------------------------------------------------------------------------- #
+# BRU PE block 0: 0x80-0xAF six 8-byte hex fields (0x98 write time, 0xA0 bufsize), 0xB0 magic '1234'
+# 0x1D0 label, 0x210/0x219/0x222/0x234 OS/host/release/arch, 0x2A1 command line
 BRU_MAGIC = b"1234"
 BRU_SIGNATURE = b"*** BRU BACKUP DATA ***"
 
@@ -20,7 +14,6 @@ def is_bru_block(data):
 
 
 def _bru_str(data, off, maxlen):
-    """NUL-terminated printable ASCII at a fixed offset; anything else -> ''."""
     raw = data[off:off + maxlen].split(b"\0", 1)[0]
     if not raw or any(c < 0x20 or c > 0x7E for c in raw):
         return ""
@@ -67,7 +60,6 @@ def _bru_iso(ts):
 
 
 def _bru_hexn(data, off, n):
-    """Exactly n bytes of space-padded hex (all digits, no junk); None otherwise."""
     s = data[off:off + n].decode("ascii", "replace").strip(" ")
     return int(s, 16) if s and re.fullmatch(r"[0-9a-fA-F]+", s) else None
 
@@ -76,10 +68,7 @@ BRU_CONT_MAGICS = (b"2345", b"3456", b"6789", b"4567")
 
 
 def parse_bru_continuation(raw_bytes):
-    """Block 0 of a BRU PE continuation tape (Volume 2, 3, ...): no 1234 archive header; the tape starts
-    mid-archive on an ordinary file/data/xattr/trailer block. Every block carries blk_num (0x88), arch_ts
-    (0x98), bufsize (0xA0) and the 0-based volume number (0xB4). When block 1 is available it must
-    continue block 0 (blk_num + 1, same arch_ts) so random data cannot pass."""
+    """Continuation block 0: blk_num 0x88, arch_ts 0x98, bufsize 0xA0, 0-based volume 0xB4. Block 1 must follow block 0."""
     data = bytes(raw_bytes or b"")
     if len(data) < 0x100 or data[0xB0:0xB4] not in BRU_CONT_MAGICS:
         return None
@@ -108,7 +97,6 @@ def parse_bru_continuation(raw_bytes):
 
 
 def parse_bru_any(raw_bytes):
-    """A BRU PE first tape (1234 header) or a continuation volume; None if neither."""
     return parse_bru_header(raw_bytes) or parse_bru_continuation(raw_bytes)
 
 
@@ -120,5 +108,4 @@ _BRU_PLACEHOLDER = re.compile(r"(\(vol \d+\)$)|(^BRU continuation)")
 
 
 def is_bru_placeholder_label(label):
-    """Empty, or a label this program made up for a continuation tape."""
     return not label or bool(_BRU_PLACEHOLDER.search(label))

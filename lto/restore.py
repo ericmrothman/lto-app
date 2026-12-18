@@ -1,4 +1,4 @@
-"""Restore: copy files off the tape in the drive with `lto_read extract`, verify MD5s, never overwrite."""
+"""Restore files via `lto_read extract` with hash verification, never overwriting."""
 import contextlib
 import datetime as dt
 import hashlib
@@ -17,15 +17,12 @@ from .drive import SIGINT_MSG, attr_val, drive_lock, finish_tape, lto, mam_attrs
 from .ltfs import ltfs_extents, ltfs_extents_by_path
 
 
-# --------------------------------------------------------------------------- #
-# Restore: copy files off the tape in the drive with `lto_read extract`
-# --------------------------------------------------------------------------- #
 MD5_KEY = "com.yoyotta.ch.md5"
-XXH_KEY = "ltfs.hash.xxhash64sum"       # XXH64, seed 0, 16 lowercase hex: checked when a file has no MD5
+XXH_KEY = "ltfs.hash.xxhash64sum"       # XXH64 seed 0, 16 lowercase hex, used when no MD5
 EMPTY_MD5 = "d41d8cd98f00b204e9800998ecf8427e"
 EMPTY_XXH = "ef46db3751d8e999"
 STAGE_NAME = ".lto_stage"
-JUNK_NOT_ON_MIRROR = "Finder litter, not on the mirror"   # a skip reason that is not a failure (see _restore)
+JUNK_NOT_ON_MIRROR = "Finder litter, not on the mirror"
 
 
 def norm_tape_path(p):
@@ -34,8 +31,6 @@ def norm_tape_path(p):
 
 
 def resolve_restore(conn, serial, items):
-    """Requested items -> (files, dirs, labels). files: concrete file rows on this tape (deduped, by id);
-    dirs: folder rows to recreate (empty ones too). Raises ScanError for an item not on this tape."""
     cols = "id, path, size_bytes, mtime, fileuid, start_block, is_dir"
     files, dirs = {}, {}
 
@@ -73,14 +68,13 @@ def resolve_restore(conn, serial, items):
 
 
 def _bru_compressed(cmd):
-    """Was the BRU archive written with -Z (compression)? Looks at single-dash flag clusters only."""
     toks = (cmd or "").split()
     skip = False
     for t in toks[1:]:
         if skip:
             skip = False
             continue
-        if t in ("-L", "-f", "-b", "-I", "-N", "-n", "-s"):     # options whose value is the next word
+        if t in ("-L", "-f", "-b", "-I", "-N", "-n", "-s"):     # options that take a value
             skip = True
             continue
         if t.startswith("-") and not t.startswith("--") and not t.startswith("-Q") and "Z" in t[1:]:
@@ -96,8 +90,7 @@ def _meta(rel):
 
 
 def _path_hex(p):
-    """Hex of the first 128 path bytes as stored on tape, or '-' to skip the path check. bru-scan wrote invalid
-    UTF-8 bytes as U+0080..U+00FF, which cannot be told apart from real Latin-1 letters: skip those."""
+    """'-' skips the path check. bru-scan maps invalid UTF-8 to U+0080..U+00FF, ambiguous with Latin-1."""
     if any(0x80 <= ord(c) <= 0xFF for c in p):
         return "-"
     try:
@@ -107,7 +100,6 @@ def _path_hex(p):
 
 
 def safe_rel(path):
-    """Catalog path -> safe relative parts: no '', '.', '..', NULs; each name at most 255 bytes."""
     parts = []
     for c in str(path).replace("\0", "").split("/"):
         if c.strip() in ("", ".", ".."):
@@ -122,7 +114,6 @@ def safe_rel(path):
 
 
 def _unique(p):
-    """p, or 'name (2).ext' etc. if something already sits there: a restore never overwrites."""
     if not os.path.lexists(p):
         return p
     stem, ext = os.path.splitext(p)
@@ -133,14 +124,12 @@ def _unique(p):
 
 
 def _inside(folder, target):
-    """Does target's parent, symlinks resolved, stay within folder?"""
     root = os.path.realpath(folder)
     parent = os.path.realpath(os.path.dirname(target))
     return parent == root or parent.startswith(root + os.sep)
 
 
 def _load_expected_hashes(conn, file_ids):
-    """The tape index's hashes for these files: ({id: md5}, {id: xxh64}), lowercase, malformed ones dropped."""
     md5s, xxhs = {}, {}
     ids = list(file_ids)
     for i in range(0, len(ids), 500):
@@ -156,9 +145,6 @@ def _load_expected_hashes(conn, file_ids):
 
 
 def restore(conn, serial, items, dest_dir, eject=False, log=print, on_progress=None, on_start=None):
-    """Restore files of tape `serial` (which must be in the drive) into a fresh folder under dest_dir.
-    items: [{"type": "tape"|"dir"|"file", "path": ..., "file_id": ...}]. on_start(proc)/on_start(None)
-    brackets the `lto_read extract` child so a caller can stop it (SIGTERM). Returns a summary dict."""
     with drive_lock():
         return _restore(conn, serial, items, dest_dir, eject, log, on_progress, on_start)
 
@@ -168,8 +154,6 @@ def _tape_name(row, serial):
 
 
 def check_loaded(conn, serial):
-    """The drive must hold tape `serial` or one of its mirrors (a mirror's own serial means its primary).
-    Returns (primary row, loaded row). Reads the loaded cartridge's MAM serial; raises ScanError."""
     tape = conn.execute("SELECT * FROM tapes_v WHERE tape_serial = ?", (serial,)).fetchone()
     if not tape:
         raise ScanError(f"tape {serial} is not in the catalog")
@@ -202,8 +186,7 @@ def check_loaded(conn, serial):
 
 
 def _occurrences(conn, serial, files):
-    """file id -> k: it is the k-th file (in catalog order) with its path on this tape. BRU tapes can
-    hold one path several times; the k-th copy on the primary is the k-th copy on the mirror."""
+    """file id -> k-th occurrence of its path on this tape (BRU tapes can repeat a path)."""
     paths = sorted({f["path"] for f in files})
     occ, seen = {}, {}
     for i in range(0, len(paths), 500):
@@ -216,8 +199,6 @@ def _occurrences(conn, serial, files):
 
 
 def plan_ltfs(conn, src, files, by_path, log):
-    """LTFS extract plan from the loaded cartridge's saved index. by_path: the files are another tape's
-    (a mirror's primary), so look them up by path instead of fileuid. Returns (plan, empty, skipped)."""
     name = _tape_name(src, src["tape_serial"])
     if not src["raw_xml_path"] or not common.resolve_in_catalog(src["raw_xml_path"]).exists():
         raise ScanError(f"the saved LTFS index for {name} is missing; scan the tape again")
@@ -241,7 +222,7 @@ def plan_ltfs(conn, src, files, by_path, log):
         elif x["symlink"]:
             skipped.append((f, "symbolic link (not restored)"))
         elif not x["length"] or not x["extents"]:
-            f["size_bytes"] = x["length"]           # no data on tape: empty, or all zeros (sparse)
+            f["size_bytes"] = x["length"]           # no data on tape, empty or sparse
             empty.append(f)
         elif any(not isinstance(p, int) or b is None for p, b, *_ in x["extents"]):
             skipped.append((f, "extent with an unknown partition or block"))
@@ -255,13 +236,11 @@ def plan_ltfs(conn, src, files, by_path, log):
 
 
 def plan_bru(conn, src, primary_serial, files, by_path, log):
-    """BRU extract plan from the loaded cartridge's header and deep-scan list. by_path: the files are
-    another tape's, so pair them by path (k-th copy with k-th copy). Returns (plan, empty, skipped, info)."""
     name = _tape_name(src, src["tape_serial"])
     meta = _meta(src["raw_meta_path"])
     h = meta.get("bru_header") or {}
     cmd = h.get("command") or ""
-    if not cmd and h.get("continuation"):          # the command line is only on the set's first tape
+    if not cmd and h.get("continuation"):          # command line is only on the set's first tape
         for (rel,) in conn.execute("SELECT raw_meta_path FROM tapes WHERE format = 'bru' AND format_time = ? "
                                    "AND tape_serial != ?", (src["format_time"], src["tape_serial"])):
             cmd = (_meta(rel).get("bru_header") or {}).get("command") or cmd
@@ -276,7 +255,7 @@ def plan_bru(conn, src, primary_serial, files, by_path, log):
     if not src["raw_xml_path"] or not common.resolve_in_catalog(src["raw_xml_path"]).exists():
         raise ScanError(f"the deep-scan file list for {name} is missing; deep scan the tape again")
     ndjson = common.resolve_in_catalog(src["raw_xml_path"])
-    empty, skipped, info, pairs = [], [], {}, []      # pairs: (f, entry or None, why)
+    empty, skipped, info, pairs = [], [], {}, []
     if by_path:
         occ = _occurrences(conn, primary_serial, files)
         found = bru_entries_by_path(ndjson, {norm_tape_path(f["path"]) for f in files}, norm=norm_tape_path)
@@ -314,16 +293,15 @@ def plan_bru(conn, src, primary_serial, files, by_path, log):
 def _restore(conn, serial, items, dest_dir, eject, log, on_progress, on_start):
     t_start = time.monotonic()
     progress = on_progress or (lambda d: None)
-    # ---- the right tape, ready: the primary itself or any of its mirrors ---- #
     primary, src = check_loaded(conn, serial)
-    serial = primary["tape_serial"]           # whose files (catalog rows, expected MD5s)
+    serial = primary["tape_serial"]           # catalog rows and expected hashes
     name = _tape_name(primary, serial)
     from_mirror = src["tape_serial"] != serial
     src_name = _tape_name(src, src["tape_serial"])
     if primary["format"] not in ("ltfs", "bru") or (primary["format"] == "bru" and primary["needs_deep_scan"]):
         raise ScanError(f"{name} has no file list to restore from"
                         + (" yet; deep scan it first" if primary["needs_deep_scan"] else ""))
-    fmt = src["format"]                       # how the files sit on the cartridge in the drive
+    fmt = src["format"]                       # format of the cartridge in the drive
     if fmt not in ("ltfs", "bru"):
         raise ScanError(f"{src_name} is a {fmt or 'unknown'} tape; restore reads LTFS and BRU tapes only")
     if fmt == "bru" and src["needs_deep_scan"]:
@@ -337,21 +315,18 @@ def _restore(conn, serial, items, dest_dir, eject, log, on_progress, on_start):
     log(f"Restore: {name}{f' from its mirror {src_name}' if from_mirror else ''}, {len(files):,} file(s), "
         f"{human(sum(f['size_bytes'] or 0 for f in files))}.")
 
-    # ---- where each file is on the loaded cartridge ---- #
     bru_info = {}
     if fmt == "ltfs":
         plan_lines, empty, skipped = plan_ltfs(conn, src, files, from_mirror, log)
     else:
         plan_lines, empty, skipped, bru_info = plan_bru(conn, src, serial, files, from_mirror, log)
-    # The mirror hashed alike without its Finder litter (.DS_Store, ._*, Icon\r: common.is_ignored_junk), so
-    # the primary's litter may simply not be on it. Not a failure: leave those files out of this restore.
+    # mirrors hash without Finder litter (common.is_ignored_junk), so primary litter may be absent
     litter = {f["id"] for f, why in skipped if why == JUNK_NOT_ON_MIRROR}
     if litter:
         skipped = [(f, why) for f, why in skipped if f["id"] not in litter]
         files = [f for f in files if f["id"] not in litter]
         log(f"Skipping {len(litter):,} Finder file(s) (.DS_Store, ._*, Icon) that {src_name} does not hold.")
 
-    # ---- fresh destination folder ---- #
     base = os.path.abspath(os.path.expanduser(str(dest_dir)))
     os.makedirs(base, exist_ok=True)
     label = f"{name} (from {src_name})" if from_mirror else name
@@ -371,13 +346,12 @@ def _restore(conn, serial, items, dest_dir, eject, log, on_progress, on_start):
                "files_restored": 0, "files_failed": 0, "md5_verified": 0, "md5_mismatches": 0, "md5_missing": 0,
                "bytes_restored": 0, "spanned_parts": 0, "seconds": 0, "error": None,
                "source_serial": src["tape_serial"], "source_name": src_name}
-    problems = []           # (path, what) for the report
+    problems = []
     joins = []
     created_dirs = set()
-    live = {"current": None, "rate": None, "mbps": None, "written": 0}    # from lto_read's progress events
+    live = {"current": None, "rate": None, "mbps": None, "written": 0}
 
     def place(f, staged, size, md5, suffix="", zero_len=0, xxh=None):
-        """Move a staged file (or create an empty one) into place, never overwriting; verify its hash."""
         parts = safe_rel(f["path"])
         if not parts:
             raise OSError("empty path")
@@ -403,7 +377,7 @@ def _restore(conn, serial, items, dest_dir, eject, log, on_progress, on_start):
         want = expected.get(f["id"])
         if not want and expected_xxh.get(f["id"]) and xxh:
             if xxh.lower() == expected_xxh[f["id"]]:
-                summary["md5_verified"] += 1       # counted with the MD5s: one "verified" number for the user
+                summary["md5_verified"] += 1
                 return target, "verified"
             summary["md5_mismatches"] += 1
             problems.append((f["path"], f"XXH64 mismatch: tape index says {expected_xxh[f['id']]}, restored file is {xxh}"))
@@ -426,11 +400,9 @@ def _restore(conn, serial, items, dest_dir, eject, log, on_progress, on_start):
         log(f"Could not restore {f['path']}: {why}")
 
     def place_bru(f, msg, staged):
-        """Place one BRU file, or its part of a file that spans tapes. False if it failed instead."""
         size = msg.get("bytes_written") or 0
         e = bru_info.get(f["id"]) or {}
-        # The catalog's deep scan says whether this file spans tapes; the reader's
-        # 'truncated' only says the data stopped at a filemark or end of data.
+        # spanning comes from the deep scan. The reader's 'truncated' only means it hit a filemark or EOD.
         cont, trunc = bool(e.get("continued")), bool(e.get("truncated"))
         here = e.get("measured_bytes")
         if msg.get("truncated") and not trunc and here is not None and size < here:
@@ -510,7 +482,7 @@ def _restore(conn, serial, items, dest_dir, eject, log, on_progress, on_start):
             summary["stopped"] = was_stopped(done_msg)
             if not summary["stopped"] and done_msg.get("error"):
                 summary["error"] = done_msg["error"]
-        for p, mtime in sorted(created_dirs, key=lambda x: -x[0].count(os.sep)):    # deepest first
+        for p, mtime in sorted(created_dirs, key=lambda x: -x[0].count(os.sep)):
             t = iso_epoch(mtime)
             if t is not None:
                 with contextlib.suppress(OSError):
@@ -542,7 +514,7 @@ def _restore(conn, serial, items, dest_dir, eject, log, on_progress, on_start):
     finally:
         shutil.rmtree(stage, ignore_errors=True)
         with contextlib.suppress(OSError):
-            os.rmdir(folder)            # only if nothing at all was restored
+            os.rmdir(folder)            # fails unless nothing was restored
         finish_tape(summary["ok"] and eject, log)
 
 

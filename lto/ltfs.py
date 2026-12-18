@@ -1,4 +1,4 @@
-"""LTFS: index XML parsing and ingest, Volume Coherency Information, and the LTFS part of a scan."""
+"""LTFS index parsing and ingest, VCI decoding, and the LTFS part of a scan."""
 import contextlib
 import os
 import time
@@ -34,9 +34,6 @@ def parse_vci(raw):
     return out
 
 
-# --------------------------------------------------------------------------- #
-# LTFS index parsing
-# --------------------------------------------------------------------------- #
 def decode_text(el):
     if el is None:
         return None
@@ -69,11 +66,9 @@ def extent_list(file_el):
 
 
 def iter_index(xml_path, meta, extents=False):
-    """Stream-parse an LTFS index, yielding one row per file/dir. Fills meta (root_name, creator, ...).
-    extents=True adds each file's full extent list (row["extents"]), for restore."""
     meta.setdefault("root_name", None)
-    stack = []        # open elements
-    dirs = []         # directory frames: {"name", "fileuid", "mtime", "xattrs"}
+    stack = []
+    dirs = []
     for ev, el in ET.iterparse(str(xml_path), events=("start", "end")):
         tag = el.tag
         if ev == "start":
@@ -130,7 +125,7 @@ def iter_index(xml_path, meta, extents=False):
                 parent.remove(el)
         elif tag == "directory":
             d = dirs.pop()
-            if dirs:   # skip the root directory itself
+            if dirs:
                 names = [x["name"] or "" for x in dirs[1:]]
                 parent_dir = "/" + "/".join(names)
                 yield ({"path": parent_dir.rstrip("/") + "/" + (d["name"] or ""), "name": d["name"] or "",
@@ -155,7 +150,6 @@ def read_xattrs(xa_el):
 
 
 def ingest_index(conn, serial, xml_path, tape_fields):
-    """LTFS: replace all files for this tape from an index XML file."""
     meta = {}
 
     def set_label(c):
@@ -176,7 +170,6 @@ def read_index_file(out_path, bufsize, log, meta, tag):
 
 
 def peek_index_header(path):
-    """Cheap validation: root tag + volumeuuid + generationnumber without parsing the whole file."""
     hdr = {}
     try:
         for ev, el in ET.iterparse(str(path), events=("start", "end")):
@@ -196,8 +189,6 @@ def peek_index_header(path):
 
 
 def ltfs_extents(xml_path, wanted_uids):
-    """fileuid -> {"length", "extents": [(partition, startblock, byteoffset, bytecount, fileoffset)], "symlink"}
-    for the wanted fileuids, read straight from the saved LTFS index."""
     out = {}
     for _ev, el in ET.iterparse(str(xml_path), events=("end",)):
         tag = el.tag
@@ -213,8 +204,7 @@ def ltfs_extents(xml_path, wanted_uids):
 
 
 def ltfs_extents_by_path(xml_path, wanted_paths, norm=lambda p: p):
-    """norm(path) -> {"length", "extents", "symlink"} for the wanted (normalized) paths. For restoring
-    from a mirror: fileuids differ between an A and a B tape, paths do not."""
+    """Keyed by path because fileuids differ between mirrored tapes."""
     out = {}
     for r in iter_index(xml_path, {}, extents=True):
         if r["is_dir"]:
@@ -226,7 +216,7 @@ def ltfs_extents_by_path(xml_path, wanted_paths, norm=lambda p: p):
 
 
 def _well_formed(path):
-    """The whole file parses: a torn index (a crash mid-write) has a good header and a cut-off body."""
+    """Full parse. A torn index (crash mid-write) has a valid header and a cut-off body."""
     try:
         for _ in ET.iterparse(str(path), events=("end",)):
             pass
@@ -236,7 +226,6 @@ def _well_formed(path):
 
 
 def _try_index_at(part, block, path, bufsize, log, meta, tag, vol_uuid):
-    """Read the index construct body that starts at (part, block) into path; its header if it is one."""
     loc = lto("locate", "--partition", part, "--block", block)
     meta["lto_read"][f"{tag}_locate"] = loc
     if not loc.get("ok"):
@@ -262,10 +251,7 @@ def _try_index_at(part, block, path, bufsize, log, meta, tag, vol_uuid):
 
 
 def _backward_search(part, path, bufsize, log, meta, vol_uuid, max_marks=8):
-    """Walk partition `part` back from end of data filemark by filemark, and read the index that follows
-    each one. Finds a periodic-sync index even when the last construct before EOD is torn (a crash in
-    the middle of an index write) or missing (data after the last sync). Returns (generation, header,
-    block) of the newest, or None."""
+    """Walk back from EOD filemark by filemark to find a periodic-sync index behind a torn or missing last index."""
     eod = lto("locate", "--partition", part, "--block", 0)
     if not eod.get("ok") or not lto("space-eod").get("ok"):
         return None
@@ -306,10 +292,7 @@ def _backward_search(part, path, bufsize, log, meta, vol_uuid, max_marks=8):
 
 
 def eod_fallback(partial, parts_to_try, ip, vol_uuid, bufsize, log, warn, meta, base, dp_used=None):
-    """No usable VCI: keep the highest-generation index found before EOD on any partition (ties go to the
-    index partition), since a sync writes only to the data partition. If the data partition's last index
-    is missing, torn, or generation 1 under more than 1 GiB of data, walk partition 1 back for a periodic-
-    sync index. The winner is moved to `partial`; returns its header or None."""
+    """Without VCI, take the highest-generation index before EOD on any partition (ties go to the index partition)."""
     best, tried = None, []
     for part in dict.fromkeys(parts_to_try):
         log(f"  fallback: partition {part}: space-eod -> space-fm -2 -> space-fm +1 -> read-to-fm")
@@ -368,10 +351,7 @@ def eod_fallback(partial, parts_to_try, ip, vol_uuid, bufsize, log, warn, meta, 
 
 def scan_ltfs(conn, *, meta, warn, log, force, tmpdir, serial, base, fields, summary, a0, a1,
               single_partition, mam_label):
-    """The LTFS part of a scan, once block 0 says VOL1/LTFS: read the label, find the newest index
-    (VCI, else the EOD fallback), save it under indexes/ and ingest it unless already cataloged.
-    Fills meta, fields and summary in place; returns summary."""
-    # 3. LTFS label: consume the filemark after VOL1, then read <ltfslabel>
+    # consume the filemark after VOL1, then read <ltfslabel>
     lbl_path = tmpdir / "ltfslabel.xml"
     for attempt in range(2):
         r = lto("read-to-fm", "--out", lbl_path, "--bufsize", DEFAULT_BUF)
@@ -400,7 +380,6 @@ def scan_ltfs(conn, *, meta, warn, log, force, tmpdir, serial, base, fields, sum
         serial = vol_uuid
         summary["serial"] = serial
 
-    # 4. Volume Coherency Information -> where is the newest index?
     mam_vcr = attr_bytes(a0, 0x0009) or attr_bytes(a1, 0x0009)
     mam_vcr_int = int.from_bytes(mam_vcr, "big") if mam_vcr else None
     cands, vci_info = [], {}
@@ -432,16 +411,13 @@ def scan_ltfs(conn, *, meta, warn, log, force, tmpdir, serial, base, fields, sum
         coherent = 0
     fields["coherent"] = coherent
 
-    # The newest generation whose VCR matches MAM 0x0009 wins; a tie goes to the index partition. After a
-    # crash between the partition 1 and partition 0 commits (or after a periodic sync), only partition 1's
-    # VCI matches and it names the newer generation, so the stale partition 0 copy is never cataloged.
+    # newest VCR-matching generation wins, ties to the index partition (a stale p0 copy after a crash loses)
     target = max(cands, key=lambda c: (c[0], c[1])) if cands else None
     expected_gen = target[0] if target else None
     meta["decisions"]["index_location"] = (
         {"method": "vci", "partition": target[2], "block": target[3], "generation": target[0]} if target else
         {"method": "fallback-eod"})
 
-    # 5. Skip if this exact index generation is already cataloged
     if target and not force:
         row = conn.execute("SELECT index_generation FROM tapes WHERE tape_serial = ? AND volume_uuid IS ? "
                            "AND index_generation = ?", (serial, vol_uuid, expected_gen)).fetchone()
@@ -456,7 +432,6 @@ def scan_ltfs(conn, *, meta, warn, log, force, tmpdir, serial, base, fields, sum
             summary["label"] = conn.execute("SELECT label FROM tapes_v WHERE tape_serial = ?", (serial,)).fetchone()[0]
             return summary
 
-    # 6. Read the index straight into indexes/
     partial = common.INDEX_DIR / f"{base}_gen{expected_gen if expected_gen is not None else 'X'}.xml.partial"
     hdr = None
     if target:

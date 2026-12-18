@@ -1,4 +1,4 @@
-"""BRU deep scan: read a whole BRU tape with `lto_read bru-scan` and ingest its NDJSON file list."""
+"""BRU deep scan via `lto_read bru-scan` and NDJSON ingest."""
 import contextlib
 import datetime as dt
 import json
@@ -14,9 +14,6 @@ from .db import bru_continuation_fields, ingest_rows
 from .drive import SIGINT_MSG, attr_val, drive_lock, finish_tape, lto, mam_attrs, run_stream, sense_str, was_stopped
 
 
-# --------------------------------------------------------------------------- #
-# BRU deep scan NDJSON (written by `lto_read bru-scan`)
-# --------------------------------------------------------------------------- #
 def _epoch_iso(t):
     if not t or not 0 < t < 4102444800:
         return None
@@ -24,7 +21,6 @@ def _epoch_iso(t):
 
 
 def bru_entry_path(p):
-    """BRU stores absolute paths ('/Volumes/x'); normalize to the catalog's '/a/b' form. '' = tape root."""
     p = unicodedata.normalize("NFC", p or "").strip()
     while p.startswith("./"):
         p = p[2:]
@@ -33,10 +29,7 @@ def bru_entry_path(p):
 
 
 def iter_bru_ndjson(ndjson_path, stats):
-    """Yield catalog rows from a bru-scan NDJSON file. Fills stats: archives, size mismatches, long paths.
-    size_bytes is the measured payload (sum of data_len over the file's blocks); a file cut off by the
-    end of the tape (truncated) keeps the header size instead, since its data continues elsewhere.
-    A file continued from the previous tape (continued) has no header here: size_bytes is the bytes here."""
+    """size_bytes is the measured data_len sum, or the header size for a truncated file."""
     stats.update({"archives": [], "mismatches": [], "mismatch_count": 0, "long_paths": 0, "truncated": 0,
                   "continued": 0})
     dirs, parents = set(), set()
@@ -52,7 +45,7 @@ def iter_bru_ndjson(ndjson_path, stats):
                 continue
             path = bru_entry_path(e.get("path"))
             if not path:
-                continue                 # the archive's own root
+                continue
             parent_dir, name = path.rsplit("/", 1)
             parent_dir = parent_dir or "/"
             is_dir = 1 if e.get("is_dir") else 0
@@ -87,7 +80,7 @@ def iter_bru_ndjson(ndjson_path, stats):
             yield {"path": path, "name": name, "parent_dir": parent_dir, "size_bytes": size,
                    "mtime": _epoch_iso(e.get("mtime")), "fileuid": f"{e.get('archive_idx', 0)}:{e.get('start_block')}",
                    "is_dir": is_dir, "start_block": e.get("start_block"), "xattrs": xattrs}
-    # Folders whose own header is not on this tape (a continuation volume): add them so browsing works.
+    # add parent dirs whose headers are on another volume
     missing = set()
     for p in parents:
         while p != "/" and p not in dirs and p not in missing:
@@ -103,7 +96,6 @@ SPANNED_NOTE = "Deep scan: the last BRU archive runs past the end of this tape (
 
 
 def ingest_bru(conn, serial, ndjson_path, tape_fields, spanned=False):
-    """Replace this tape's files from a bru-scan NDJSON file and mark it deep-scanned."""
     stats = {}
     fields = dict(tape_fields, format="bru", needs_deep_scan=0)
     row = conn.execute("SELECT label, notes FROM tapes WHERE tape_serial = ?", (serial,)).fetchone()
@@ -124,7 +116,6 @@ def ingest_bru(conn, serial, ndjson_path, tape_fields, spanned=False):
 
 
 def bru_entries(ndjson_path, wanted):
-    """(archive_idx, start_block) -> NDJSON entry for the wanted files (raw tape path and spanning flags)."""
     out = {}
     with open(ndjson_path, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
@@ -138,9 +129,7 @@ def bru_entries(ndjson_path, wanted):
 
 
 def bru_entries_by_path(ndjson_path, wanted_paths, norm=lambda p: p):
-    """norm(catalog path) -> [NDJSON file entries in tape order] for the wanted paths. For restoring
-    from a mirror: a BRU tape can hold one path several times, so the k-th copy on the primary
-    pairs with the k-th entry here."""
+    """Entries in tape order, since one path can occur several times on a BRU tape."""
     out = {}
     with open(ndjson_path, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
@@ -158,12 +147,8 @@ def bru_entries_by_path(ndjson_path, wanted_paths, norm=lambda p: p):
     return out
 
 
-# --------------------------------------------------------------------------- #
-# Deep scan (BRU): read the whole tape with `lto_read bru-scan`
-# --------------------------------------------------------------------------- #
 def deep_progress(p, used_bytes):
-    """bru-scan progress line -> UI/CLI dict with an approximate ETA. used_bytes comes from MAM and
-    counts what is physically on tape (after drive compression), so percent and ETA are estimates."""
+    """used_bytes comes from MAM and counts post-compression bytes, so pct and ETA are estimates."""
     done = p.get("bytes_read") or 0
     rate = (p.get("avg_mb_per_sec") or 0) * 1e6
     pct = eta = None
@@ -184,9 +169,6 @@ def _cli_progress(d):
 
 
 def deepscan(conn, eject=False, log=print, on_progress=None, on_start=None):
-    """Catalog every file on the BRU tape in the drive by reading it end to end.
-    on_start(proc)/on_start(None) brackets the bru-scan child so a caller can stop it (SIGTERM).
-    Takes the drive lock (re-entrant, so callers already holding it are fine)."""
     with drive_lock():
         return _deepscan(conn, eject, log, on_progress, on_start)
 
@@ -235,7 +217,7 @@ def _deepscan(conn, eject, log, on_progress, on_start):
             d.update(serial=serial, name=name)
             (on_progress or _cli_progress)(d)
     try:
-        # Ctrl-C: the child got the same SIGINT; it finishes the in-flight READ and reports stopped.
+        # child got the same SIGINT, finishes the in-flight READ, and reports stopped
         done = run_stream(common.LTO_READ, "bru-scan", "--out", partial, "--long-path-dump", longpaths,
                           on_event=on_event, on_start=on_start, sigint_msg=SIGINT_MSG)
         if on_progress is None:

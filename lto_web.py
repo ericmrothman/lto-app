@@ -1,20 +1,5 @@
 #!/usr/bin/env python3
-"""LTO App local web app: http://127.0.0.1:8765 (--port to change it)
-
-Python 3.9 stdlib only. One process serves one catalog for its whole life: switching
-catalogs (POST /api/catalog/switch or /new) writes settings.json and re-executes this
-process with --db, so nothing tied to the old catalog survives. With no catalog yet it
-serves a welcome page that creates or opens one.
-
-One DriveWorker thread owns every drive operation and holds the drive lock while it works, so this
-server and the CLI (lto_catalog.py scan/watch) never touch the drive at the same time. While a browser
-is connected (an SSE client) and the worker is idle, it polls every ~3.5 s (15 s while the drive is
-missing or held elsewhere) with `lto_read probe` (TEST UNIT READY; when ready, also the MAM serial,
-capacity and write protection) under a non-waiting drive lock, and publishes only real changes.
-A scan, deep scan, restore or tape removal (DELETE /api/tapes/<serial>) holds the drive lock for its
-whole run, so nothing else touches the drive or writes the catalog under it; POST /api/drive/stop ends
-a running job.
-"""
+"""LTO App local web server on 127.0.0.1:8765. One DriveWorker thread owns every drive operation."""
 import argparse
 import collections
 import contextlib
@@ -43,7 +28,7 @@ HOST, DEFAULT_PORT = "127.0.0.1", 8765
 MUTATING_HEADER = ("X-LTO-UI", "1")
 WEB_DIR = cat.HERE / "web"
 IMMUTABLE_STATIC = {"/fonts/hanken-grotesk.woff2"}
-STATIC = {   # explicit allowlist; nothing else on disk is ever served
+STATIC = {  # the only files served from disk
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
@@ -54,7 +39,7 @@ CSP = ("default-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' da
        "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 CHIME = "/System/Library/Sounds/Glass.aiff"
 MAX_BODY = 64 * 1024
-MAX_FIELD = {"barcode": 64, "label": 200}     # characters; anything else gets 2000
+MAX_FIELD = {"barcode": 64, "label": 200}
 
 STATE_TEXT = {
     "unknown": "Drive not checked yet",
@@ -78,15 +63,13 @@ PHASE_TEXT = {
     "waiting_for_removal": "Waiting for the tape to be removed",
     "stopping": "Stopping",
 }
-JOBS = {"scan", "start_conveyor", "restore"}   # drive jobs that keep the Mac awake (deep scans run inside them)
+JOBS = {"scan", "start_conveyor", "restore"}
 MAX_RESTORE_ITEMS = 5000
-POLL_S, POLL_BACKOFF_S = 3.5, 15.0             # auto-poll cadence; backoff while unavailable / in use
-KR_NOT_FOUND, KR_EXCLUSIVE, KR_BUSY = 0xE00002F0, 0xE00002C5, 0xE00002D5   # IOReturn codes
+POLL_S, POLL_BACKOFF_S = 3.5, 15.0
+KR_NOT_FOUND, KR_EXCLUSIVE, KR_BUSY = 0xE00002F0, 0xE00002C5, 0xE00002D5  # IOReturn codes
 
-# Stop ladders: (signal, seconds to wait for the child to exit). Each stoppable lto_read child carries its own.
-# A wait (wait-ready, removal poll) holds no data: end it fast; a second SIGTERM forces it to release the drive.
-# bru-scan and extract finish their in-flight READ on the first SIGTERM and write a summary; force only if
-# they are still there minutes later.
+# Stop ladder steps are (signal, seconds to wait for the child to exit).
+# bru-scan and extract finish their in-flight READ on the first SIGTERM, hence GRACEFUL's long first wait.
 FAST = ((signal.SIGTERM, 3), (signal.SIGTERM, 2), (signal.SIGKILL, 0))
 GRACEFUL = ((signal.SIGTERM, 300), (signal.SIGTERM, 10), (signal.SIGKILL, 0))
 
@@ -96,7 +79,6 @@ def now_hms():
 
 
 def build_id():
-    """Hash of the code this server runs, so LTO App.app can tell its own build from another."""
     root = cat.HERE
     files = [root / "lto_web.py", root / "lto_catalog.py", root / "bin" / "lto_read"]
     files += sorted((root / "lto").glob("*.py")) + sorted(f for f in (root / "web").rglob("*")
@@ -108,15 +90,13 @@ def build_id():
     return h.hexdigest()[:12]
 
 
-# --------------------------------------------------------------------------- #
-# The catalog this process serves (fixed for its lifetime; switching restarts the process)
-# --------------------------------------------------------------------------- #
+# One catalog per process. A catalog switch re-executes the process via os.execv (RESTART_ARGV).
 class Catalog:
-    READERS = 8                     # pooled read-only connections kept open at most
+    READERS = 8
 
     def __init__(self, path=None, problem=None):
-        self.path = path            # Path of the open catalog, or None (welcome page)
-        self.problem = problem      # why none is open, when the last one could not be opened
+        self.path = path
+        self.problem = problem
         self.id = None
         self.readonly = False
         self.sync_warning = None
@@ -125,9 +105,7 @@ class Catalog:
 
     @contextlib.contextmanager
     def reader(self):
-        """A read-only connection from a small LIFO pool (warmest page cache first): every request gets its own
-        thread, so thread-locals would never be reused. A catalog switch re-executes the process, so the pool
-        needs no invalidation; an idle connection holds no WAL snapshot, so it never blocks a checkpoint."""
+        # LIFO pool. An idle connection holds no WAL snapshot, so it never blocks a checkpoint.
         if not self.open:
             raise ValueError("Open or create a catalog first")
         try:
@@ -149,7 +127,6 @@ class Catalog:
                     conn.close()
 
     def close_readers(self):
-        """Server shutdown or restart: close every pooled connection; ones still in use close on return."""
         self._closed = True
         while True:
             try:
@@ -163,15 +140,13 @@ class Catalog:
 
     @classmethod
     def load(cls, cli_db):
-        """Open the catalog named by --db, $LTO_CATALOG_DB or settings. Only one named explicitly
-        (--db or the environment) is created when missing; a missing settings catalog shows the welcome page."""
         db = common.resolve_default_db(cli_db)
         if db is None:
             return cls()
         explicit = bool(cli_db or os.environ.get("LTO_CATALOG_DB"))
         if not db.exists() and not explicit:
             return cls(problem=f"The last catalog was not found: {db}")
-        common.set_catalog(db)           # before open_db: its BRU backfill reads index files beside the catalog
+        common.set_catalog(db)  # before open_db, whose BRU backfill reads index files beside the catalog
         try:
             conn = cat.open_db(db, create=explicit)
         except cat.CatalogError as e:
@@ -201,12 +176,9 @@ class Catalog:
 
 CATALOG = Catalog()
 BUILD_ID = None
-RESTART_ARGV = None      # set when a switch asks main() to re-execute the process
+RESTART_ARGV = None
 
 
-# --------------------------------------------------------------------------- #
-# Server-sent events broker
-# --------------------------------------------------------------------------- #
 class Broker:
     def __init__(self):
         self._lock = threading.Lock()
@@ -223,7 +195,6 @@ class Broker:
             self._subs.discard(q)
 
     def count(self):
-        """Connected SSE clients; the worker only auto-polls the drive while someone is watching."""
         with self._lock:
             return len(self._subs)
 
@@ -234,13 +205,10 @@ class Broker:
         for q in subs:
             try:
                 q.put_nowait(msg)
-            except queue.Full:      # a stuck client: drop it rather than block the worker
+            except queue.Full:  # drop a stuck client so the worker never blocks
                 self.unsubscribe(q)
 
 
-# --------------------------------------------------------------------------- #
-# Drive worker: the only thread that talks to the drive
-# --------------------------------------------------------------------------- #
 class Busy(Exception):
     pass
 
@@ -253,26 +221,24 @@ class DriveWorker(threading.Thread):
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
         self.drive = {"state": "unknown", "text": STATE_TEXT["unknown"], "detail": None, "checked_at": None}
-        self.activity = "idle"           # idle | checking | scanning | ejecting | conveyor | deepscanning | restoring
+        self.activity = "idle"
         self.conveyor = {"running": False, "phase": None, "phase_text": None,
                          "eject": False, "chime": True, "deep_scan": False, "tapes_done": 0}
         self.last_scan = None
         self.log_lines = collections.deque(maxlen=300)
-        self._child = None               # (proc, ladder) of the one stoppable lto_read child, or None
-        self.deep = None                 # live deep-scan progress (None when not deep scanning)
-        self.restore = None              # live restore progress (None when not restoring)
-        self._restore_pub = 0.0          # when restore progress was last published
+        self._child = None
+        self.deep = None
+        self.restore = None
+        self._restore_pub = 0.0
         self.last_restore = None
-        self._rev = 0                    # snapshot number: SSE clients drop a snapshot older than one applied
-        self.job = {}                    # after-job settings of the running job: eject, chime, deep_scan
+        self._rev = 0
+        self.job = {}
         self.conn = None
-        self.exporting = False           # an export copy is being written (blocks switch and shutdown)
-        self.closing = False             # shutting down or restarting: accept no new job
+        self.exporting = False
+        self.closing = False
 
-    # ---- state + events ------------------------------------------------ #
     def snapshot(self):
-        """The whole state, numbered. Snapshots are published after the lock is released and from several
-        threads, so they can arrive out of order; a higher revision is always a later, complete state."""
+        # Published from several threads, so snapshots can arrive out of order. Clients keep the highest revision.
         with self.lock:
             self._rev += 1
             return {"revision": self._rev, "drive": dict(self.drive), "activity": self.activity,
@@ -308,8 +274,6 @@ class DriveWorker(threading.Thread):
             return list(self.log_lines)[-n:]
 
     def _set_drive(self, state, detail=None, tape=None, text=None, manual=True):
-        """tape: the catalog's view of the loaded cartridge (identified by MAM serial), if known.
-        manual=False (auto-poll) publishes only when (state, text, detail, tape) changed."""
         drive = {"state": state, "text": text or STATE_TEXT.get(state, state), "detail": detail,
                  "checked_at": now_hms(), "tape": tape, "manual_check": manual}
         if not manual:
@@ -319,7 +283,6 @@ class DriveWorker(threading.Thread):
                     return
         self._set(drive=drive)
 
-    # ---- commands (called from HTTP threads) --------------------------- #
     def submit(self, cmd, **kw):
         with self.lock:
             if self.closing:
@@ -336,7 +299,6 @@ class DriveWorker(threading.Thread):
         self.cmds.put((cmd, kw))
 
     def try_close(self):
-        """Claim the idle server for a shutdown or restart: True (and no new job starts) if nothing runs."""
         with self.lock:
             if self.activity != "idle" or self.exporting or self.closing:
                 return False
@@ -352,21 +314,15 @@ class DriveWorker(threading.Thread):
             return "The catalog server is restarting"
 
     def wake(self):
-        """A new SSE client connected: poll now instead of waiting out the interval/backoff."""
         self.cmds.put((None, None))
 
     def stop(self):
-        """POST /api/drive/stop (immediate, not queued): stop the running restore, deep scan and/or conveyor.
-        A stopped deep scan finishes its current read, rewinds and leaves the tape needing a deep scan.
-        A stopped restore finishes its current read, keeps the files already restored and rewinds.
-        A scan is never interrupted; a conveyor told to stop finishes the tape it is scanning.
-        Returns what was stopped: "restore", "deepscan", "conveyor" or None."""
         with self.lock:
             what = ("restore" if self.restore is not None
                     else "deepscan" if self.deep is not None else "conveyor" if self.conveyor["running"] else None)
             if what is None:
                 return None
-            already = self.stop_event.is_set()   # a second click must not signal the child again
+            already = self.stop_event.is_set()  # a second Stop must not signal the child again
             self.stop_event.set()
             for live in (self.restore, self.deep):
                 if live is not None:
@@ -389,10 +345,7 @@ class DriveWorker(threading.Thread):
                      else "Stopping the conveyor.")
         return what
 
-    # ---- child process control ----------------------------------------- #
     def _tracker(self, ladder):
-        """on_start callback that keeps a running lto_read child, with its stop ladder, in self._child.
-        A child that starts after Stop was pressed is signaled at once (stop() saw no child to signal)."""
         def on_start(proc):
             with self.lock:
                 self._child = None if proc is None else (proc, ladder)
@@ -403,7 +356,6 @@ class DriveWorker(threading.Thread):
 
     @staticmethod
     def _escalate(proc, ladder):
-        """Walk a child's stop ladder on a side thread: send each signal, then wait up to its seconds for exit."""
         def run():
             for sig, wait in ladder:
                 try:
@@ -418,14 +370,10 @@ class DriveWorker(threading.Thread):
         threading.Thread(target=run, daemon=True).start()
 
     def _wait_lto(self, *args):
-        """Run a cancellable wait (wait-ready / removal poll)."""
         return cat.lto(*args, on_start=self._tracker(FAST))
 
-    # ---- worker loop ---------------------------------------------------- #
     @contextlib.contextmanager
     def _awake(self):
-        """Keep the Mac from idle-sleeping while a tape job runs, in the browser or the app.
-        caffeinate -w also ends on its own if this process dies. A closed laptop lid still sleeps."""
         try:
             proc = subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())],
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -454,23 +402,21 @@ class DriveWorker(threading.Thread):
                 except cat.DriveBusy as e:
                     self._set_drive("in_use", str(e))
                     self.log(f"Could not use the drive: {e}")
-                except Exception as e:         # keep the worker alive no matter what
+                except Exception as e:
                     self.log(f"Unexpected error during {cmd}: {e!r}")
                 finally:
                     self._set(activity="idle")
                 continue
-            # Auto-poll lives outside the command try/finally: it must never reset activity
-            # to idle over a command that submit() just queued, and a glitch must not kill the thread.
+            # Auto-poll stays outside the command try/finally so it never resets activity over a queued command.
             try:
                 self._poll()
             except Exception as e:
                 msg = f"Drive auto-check failed: {e!r}"
-                if msg != getattr(self, "_poll_err", None):    # print once per distinct error, never log()
+                if msg != getattr(self, "_poll_err", None):
                     self._poll_err = msg
                     print(f"[{now_hms()}] {msg}", flush=True)
 
     def _poll(self):
-        """Background status: only while a browser watches and the worker is idle; never waits for the lock."""
         if self.broker.count() == 0:
             return
         with self.lock:
@@ -480,7 +426,7 @@ class DriveWorker(threading.Thread):
             with cat.drive_lock(blocking=False, grace_s=0):
                 p = cat.lto("probe")
         except cat.DriveBusy as e:
-            if not e.local:              # local: this server is briefly removing a tape; nothing changed
+            if not e.local:  # local means this server's own tape removal holds the lock
                 self._set_drive("in_use", text="Drive in use by another catalog process", manual=False)
             return
         if p.get("_rc") == 3:
@@ -493,7 +439,6 @@ class DriveWorker(threading.Thread):
 
     @staticmethod
     def _open_failure(d):
-        """lto_read exit 3 -> (state, detail, tape, text): unplugged vs held by another app."""
         kr = (d.get("open_kr", d.get("kr")) or 0) & 0xFFFFFFFF
         if kr in (KR_EXCLUSIVE, KR_BUSY):
             return "in_use", None, None, "Drive in use by another app"
@@ -525,11 +470,10 @@ class DriveWorker(threading.Thread):
                             self._loaded_tape() if state == "ready" else None)
 
     def _loaded_tape(self):
-        """Identify the cartridge by its MAM serial (one READ ATTRIBUTE) and look it up in the catalog."""
+        # MAM attribute 0x0401 is the medium serial number
         return self._tape_row(cat.attr_val(cat.mam_attrs(cat.lto("mam", "--partition", 0)), 0x0401))
 
     def _tape_row(self, serial):
-        """Catalog row for a MAM serial, read fresh every time so renames and new scans show up."""
         if not serial:
             return None
         r = self.conn and self.conn.execute(
@@ -546,9 +490,7 @@ class DriveWorker(threading.Thread):
         return t
 
     def _mark_ready(self, serial):
-        """A job has opened and identified the cartridge: the drive is ready, whatever the last auto-check saw.
-        No auto-check runs during a job, so without this a check that caught the tape loading ('Tape is
-        loading', 2/04/01) would stand for the whole job."""
+        # No auto-check runs during a job, so a stale "Tape is loading" (2/04/01) would otherwise persist.
         if not serial:
             return
         with self.lock:
@@ -557,7 +499,7 @@ class DriveWorker(threading.Thread):
             return
         detail = cur.get("detail") or "HP Ultrium"
         if cur.get("state") != "ready":
-            detail = detail.split(", ")[0]          # keep the drive name, drop the old sense text
+            detail = detail.split(", ")[0]
         self._set_drive("ready", detail, self._tape_row(serial), manual=False)
 
     def _do_eject(self):
@@ -574,14 +516,10 @@ class DriveWorker(threading.Thread):
             pass
 
     def _maybe_chime(self, chime, ok, stopped, t0):
-        """Chime when a Scan or Restore ends, unless the user stopped it or it failed straight away
-        (wrong tape, no tape, bad plan) while they are still at the desk. A failure deep into a long run still
-        chimes. The conveyor chimes on its own, once per tape."""
         if chime and not stopped and (ok or time.monotonic() - t0 >= 10):
             self._chime()
 
     def _do_scan(self, notes=None, eject=False, force=False, deep_scan=False, chime=True):
-        """One scan from the Scan button."""
         self.stop_event.clear()
         t0 = time.monotonic()
         out = self._scan_one(notes, eject, force, deep_scan)
@@ -600,9 +538,6 @@ class DriveWorker(threading.Thread):
         return {"serial": r["tape_serial"], "name": r["name"]} if r else None
 
     def _scan_one(self, notes, eject, force, deep_scan):
-        """Scan the loaded tape; with deep_scan, go on to read a BRU tape end to end if it needs it.
-        Leaves the tape unloaded when eject, except after a Stop (then it is rewound in the drive).
-        Returns {"ok", "stopped"} for the whole job (scan plus any deep scan)."""
         conveyor = self.conveyor["running"]
         self._set(activity="conveyor" if conveyor else "scanning")
         self.log("Scan started.")
@@ -616,14 +551,14 @@ class DriveWorker(threading.Thread):
                 self._unload()
             return {"ok": False, "stopped": False}
         if not (eject and not deep_scan):
-            self._mark_ready(s.get("serial"))       # still in the drive: whatever the auto-check last saw, it is ready
+            self._mark_ready(s.get("serial"))
         keys = ("serial", "barcode", "label", "format", "files", "dirs", "file_bytes", "skipped",
                 "index_generation", "coherent", "tape_alert", "used_bytes", "total_bytes", "warnings")
         last = dict({k: s.get(k) for k in keys}, ok=True, finished_at=now_hms(),
                     seconds=round(time.monotonic() - t0, 1))
         named = s.get("serial") and self.conn.execute(
             "SELECT barcode, label FROM tapes_v WHERE tape_serial = ?", (s["serial"],)).fetchone()
-        if named:      # show the tape under the user's name, not the raw one the scan read
+        if named:
             last.update(barcode=named["barcode"], label=named["label"])
             s = dict(s, barcode=named["barcode"])
         last["tape_alert_flags"], last["tape_alert_impact"], last["health_ok"] = cat.tape_health(
@@ -646,13 +581,12 @@ class DriveWorker(threading.Thread):
             return done
         if self.stop_event.is_set():
             self.log("Stopped before the deep scan; the tape still needs one.")
-            if eject and conveyor:       # the conveyor was told to stop after this tape: hand it back
+            if eject and conveyor:
                 self._unload()
             return {"ok": True, "stopped": True}
         return self._deepscan(eject, conveyor)
 
     def _deepscan(self, eject, conveyor):
-        """Returns {"ok", "stopped"}."""
         stage = {"conveyor": {"phase": "deep_scanning"}} if conveyor else {"activity": "deepscanning"}
         self._set(deep={"stopping": False}, **stage)
         s = None
@@ -662,7 +596,7 @@ class DriveWorker(threading.Thread):
         except (cat.ScanError, cat.DriveError) as e:
             self.log(f"Deep scan failed: {e}")
             self._set(last_scan={"ok": False, "error": f"Deep scan: {e}", "finished_at": now_hms()})
-            if eject and conveyor:       # keep the conveyor moving; the tape stays marked for a deep scan
+            if eject and conveyor:
                 self._unload()
         finally:
             self._set(deep=None)
@@ -714,9 +648,6 @@ class DriveWorker(threading.Thread):
         self._do_check_status()
 
     def _throttled_progress(self, job, d, mark_ready):
-        """Publish job progress (job names the attribute holding it) at most twice a second, or at once on a phase
-        change. Never clears the job's "stopping" flag, which belongs to stop(). mark_ready: the event carries a
-        serial just read off the cartridge."""
         if mark_ready:
             self._mark_ready(d.get("serial"))
         now = time.monotonic()
@@ -756,7 +687,7 @@ class DriveWorker(threading.Thread):
                         self._set_drive("unavailable" if w.get("_rc") == 3 else "error", cat.sense_str(w))
                         self.log(f"Drive error: {cat.sense_str(w)}. Retrying in 10 seconds.")
                         self.stop_event.wait(10)
-                    continue           # plain timeout with no tape: keep waiting
+                    continue
                 self._set_drive("ready")
                 self._set(conveyor={"phase": "scanning"})
                 self._scan_one(None, eject, False, deep_scan)
@@ -778,7 +709,6 @@ class DriveWorker(threading.Thread):
         self._do_check_status()
 
     def _wait_removal(self):
-        """Poll until the drive is empty. Returns False if stopped first."""
         while not self.stop_event.is_set():
             st = self._wait_lto("status", "--timeout", 2)
             if self.stop_event.is_set():
@@ -790,9 +720,6 @@ class DriveWorker(threading.Thread):
         return False
 
 
-# --------------------------------------------------------------------------- #
-# HTTP
-# --------------------------------------------------------------------------- #
 def as_bool(v, default=False):
     if v is None:
         return default
@@ -812,16 +739,15 @@ def int_param(qs, name, default, lo, hi):
 class Handler(BaseHTTPRequestHandler):
     server_version = "lto-catalog"
     sys_version = ""
-    worker = None      # set in main()
+    worker = None
     broker = None
     port = DEFAULT_PORT
     allowed_hosts = set()
     allowed_origins = set()
 
-    def log_message(self, fmt, *args):     # quiet access log; errors still print
+    def log_message(self, fmt, *args):
         pass
 
-    # ---- plumbing ------------------------------------------------------- #
     def _headers(self, code, ctype, length=None, extra=None):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
@@ -915,14 +841,12 @@ class Handler(BaseHTTPRequestHandler):
             data = (WEB_DIR / name).read_bytes()
         except OSError:
             return self.err(404, "not found")
-        # The font never changes between builds; HTML, CSS and JS stay no-store (index.html loads /app.js
-        # without a version, so caching those would keep a stale copy after an update).
+        # Only the font is cacheable because index.html loads /app.js without a version.
         extra = {"Cache-Control": "public, max-age=31536000, immutable"} if path in IMMUTABLE_STATIC else None
         self._headers(200, ctype, len(data), extra=extra)
         self.wfile.write(data)
 
     def db(self):
-        """A read-write connection, for handlers that change the catalog. Reads use CATALOG.reader()."""
         if not CATALOG.open:
             raise ValueError("Open or create a catalog first")
         return cat.open_db()
@@ -934,7 +858,6 @@ class Handler(BaseHTTPRequestHandler):
         if write and CATALOG.readonly:
             raise Busy("This catalog is read-only")
 
-    # ---- endpoints ------------------------------------------------------- #
     def ping(self, qs):
         self.send_json(200, {"ok": True, "app": "lto-catalog", "pid": os.getpid(), "port": self.port,
                              "version": BUILD_ID, "code_root": str(cat.HERE),
@@ -942,7 +865,6 @@ class Handler(BaseHTTPRequestHandler):
                              "activity": self.worker.activity})
 
     def shutdown(self, qs):
-        """Stop an idle server, so a newer LTO App.app can take over the port."""
         try:
             with cat.drive_lock(blocking=False, grace_s=2.0):
                 if not self.worker.try_close():
@@ -1036,10 +958,8 @@ class Handler(BaseHTTPRequestHandler):
                            chime=as_bool(b.get("chime"), True))
         self.send_json(202, {"ok": True})
 
-    # ---- file pickers for the browser (LTO App.app uses native panels instead) ---- #
     def _pick(self, statement, *argv):
-        """Run one AppleScript chooser. Plain osascript (no Finder / System Events), so no automation prompt.
-        Text the user typed or the UI chose travels as argv, never inside the script."""
+        # User-supplied text goes in argv only and is never interpolated into the script.
         script = ["on run argv", "tell current application to activate", f"return POSIX path of ({statement})",
                   "end run"]
         try:
@@ -1075,9 +995,7 @@ class Handler(BaseHTTPRequestHandler):
         self._pick("choose file name with prompt (item 1 of argv) default name (item 2 of argv) "
                    "default location (path to documents folder)", prompt, name.replace("/", "-")[:200])
 
-    # ---- catalog management ------------------------------------------------ #
     def catalog(self, qs):
-        """?sizes=1 adds db_bytes and index_bytes, for the export choices."""
         info = CATALOG.info()
         if CATALOG.open and as_bool(qs.get("sizes", [None])[0]):
             with CATALOG.reader() as conn:
@@ -1096,7 +1014,6 @@ class Handler(BaseHTTPRequestHandler):
         return v
 
     def _restart_into(self, db):
-        """Reply, then let main() re-execute this process on db. Caller has claimed the worker (try_close)."""
         global RESTART_ARGV
         common.remember_catalog(db)
         RESTART_ARGV = restart_argv(db, self.port)
@@ -1105,7 +1022,6 @@ class Handler(BaseHTTPRequestHandler):
         threading.Thread(target=self.server.shutdown, daemon=True).start()
 
     def catalog_new(self, qs):
-        """A folder path makes <folder>/catalog.db (the save panel's usual answer); a .db path is used as is."""
         target = self._path_arg(self.body())
         db = target if target.suffix.lower() == ".db" else target / "catalog.db"
         if db.exists():
@@ -1122,14 +1038,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def catalog_switch(self, qs):
         db = self._path_arg(self.body())
-        if db.is_dir() and (db / "catalog.db").is_file():       # a catalog folder (Export copy, full)
+        if db.is_dir() and (db / "catalog.db").is_file():
             db = db / "catalog.db"
         if CATALOG.open and db == CATALOG.path:
             return self.send_json(200, {"ok": True, "restarting": False, "db_path": str(db)})
         if not self.worker.try_close():
             raise Busy(self.worker.busy_reason())
         try:
-            cat.open_db(db, backfill=False).close()       # refuse a bad file before settings change
+            cat.open_db(db, backfill=False).close()
         except cat.CatalogError:
             self.worker.closing = False
             raise
@@ -1210,8 +1126,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200, {"ok": True, "tape": t})
 
     def tape_delete(self, qs, serial):
-        """Remove a tape from the catalog. Takes the drive lock, so it never runs under a drive job
-        (scan, deep scan, restore) in this server or the CLI."""
         self.need_catalog(write=True)
         busy = "The drive is busy; wait or stop it before removing a tape"
         try:
@@ -1237,7 +1151,7 @@ class Handler(BaseHTTPRequestHandler):
         order = self.body().get("order")
         conn = self.db()
         try:
-            full = cat.set_tape_order(conn, order)     # ValueError -> 400
+            full = cat.set_tape_order(conn, order)
         finally:
             conn.close()
         self.broker.publish("tapes_changed", {"order": True})
@@ -1282,16 +1196,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200, dict(res, ok=True))
 
     def files(self, qs):
-        flt = self._file_filter(qs)          # validate before touching the database
+        flt = self._file_filter(qs)
         with CATALOG.reader() as conn:
             res = list_files(conn, flt, int_param(qs, "limit", 100, 1, 1000), int_param(qs, "offset", 0, 0, 10 ** 9))
         self.send_json(200, dict(res, ok=True))
 
     def files_csv(self, qs):
-        """Stream the export over HTTP/1.0: no Content-Length, the connection close ends the body."""
         flt = self._file_filter(qs)
-        # The connection stays checked out until the stream ends; closing the generator finalizes its
-        # cursor (also on BrokenPipeError / ConnectionResetError), so the pooled connection holds no snapshot.
+        # Closing the generator finalizes its cursor, so the pooled connection returns holding no snapshot.
         with CATALOG.reader() as conn, contextlib.closing(iter_files_csv(conn, flt)) as chunks:
             self.close_connection = True
             self._headers(200, "text/csv; charset=utf-8", extra={
@@ -1341,15 +1253,12 @@ class Server(ThreadingHTTPServer):
 
 
 def restart_argv(db, port):
-    """The command line that re-executes this server on another catalog, same interpreter flags and port."""
     keep = [f for f in ("--stdin-lifeline", "--no-startup-check") if f in sys.argv[1:]]
     return ([sys.executable] + subprocess._args_from_interpreter_flags() + [os.path.abspath(sys.argv[0])]
             + ["--port", str(port), "--db", str(db)] + keep)
 
 
 def watch_lifeline(httpd, worker):
-    """--stdin-lifeline: LTO App.app holds this process's stdin open. When the app quits or crashes,
-    stdin reaches end of file; stop once no tape job is running (never in the middle of one)."""
     def run():
         try:
             while sys.stdin.buffer.read(1):
@@ -1374,7 +1283,7 @@ def main(argv=None):
     args = p.parse_args(argv)
 
     BUILD_ID = build_id()
-    CATALOG = Catalog.load(args.db)          # opening also migrates the schema before serving
+    CATALOG = Catalog.load(args.db)
     if CATALOG.problem:
         print(f"No catalog open: {CATALOG.problem}", file=sys.stderr, flush=True)
     broker = Broker()
@@ -1393,7 +1302,7 @@ def main(argv=None):
 
     def stop(signum, frame):
         global RESTART_ARGV
-        RESTART_ARGV = None            # a quit during a catalog switch wins: stop instead of restarting
+        RESTART_ARGV = None  # a quit during a catalog switch stops instead of restarting
         worker.stop()
         threading.Thread(target=httpd.shutdown, daemon=True).start()
     signal.signal(signal.SIGTERM, stop)

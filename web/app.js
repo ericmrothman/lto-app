@@ -1,5 +1,5 @@
 'use strict';
-/* LTO App UI. Every piece of catalog data goes into the DOM via textContent. */
+/* LTO App UI. All catalog data enters the DOM via textContent (XSS). */
 
 const $ = (id) => document.getElementById(id);
 
@@ -19,7 +19,6 @@ function el(tag, props, ...kids) {
   return n;
 }
 
-/* ---------- api ---------- */
 async function apiGet(path, signal) {
   const r = await fetch(path, { signal, cache: 'no-store' });
   const j = await r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }));
@@ -39,7 +38,6 @@ async function apiSend(method, path, body, signal) {
 }
 const enc = encodeURIComponent;
 
-/* ---------- formatting ---------- */
 function bytes(n) {
   if (n == null) return '';
   if (n < 1000) return `${n} bytes`;
@@ -61,7 +59,6 @@ function date(s, withTime) {
 const FORMAT_NAME = { ltfs: 'LTFS', tar: 'tar', bru: 'BRU', encrypted: 'Encrypted', blank: 'Blank', unknown: 'Unknown format' };
 const HASH_KEY = /\.(md5|sha1|sha256|sha512|xxhash(64|128)?|crc32|checksum)$/i;
 
-/* ---------- drive card: strip, in-flight monitor, Scan pane, footer ---------- */
 let snap = null;
 
 const DOT = {
@@ -74,14 +71,12 @@ const CHECKABLE = new Set(['unavailable', 'error', 'check_condition', 'unit_atte
 const IN_FLIGHT = new Set(['scanning', 'deepscanning', 'conveyor', 'restoring']);
 const onOff = (v) => (v ? 'on' : 'off');
 
-/* "2h 40m" / "35m" */
 function duration(s) {
   const mins = Math.max(1, Math.round(s / 60));
   const h = Math.floor(mins / 60), m = mins % 60;
   return h ? `${h}h ${String(m).padStart(2, '0')}m` : `${m}m`;
 }
 
-/* The loaded cartridge as the catalog knows it. */
 function loadedNote(t) {
   if (!t.cataloged) return 'new tape';
   if (t.needs_deep_scan) return 'needs deep scan';
@@ -103,7 +98,6 @@ function renderStrip(s) {
   $('btn-eject').disabled = busy;
 }
 
-/* One drive-wide monitor while a job runs, the same on every tab. */
 function flightView(s) {
   const conv = s.conveyor || {}, d = s.deep, r = s.restore, job = s.job || {};
   const v = { title: '', stop: true, stopping: false, pct: null, approx: false, stats: [], settings: '' };
@@ -148,7 +142,7 @@ function flightView(s) {
   }
   const t = s.drive.tape;
   v.title = `Scanning ${t ? (t.barcode || t.label || t.tape_serial) : 'the tape'}`;
-  v.stop = false;                          // a quick index scan cannot be stopped
+  v.stop = false;
   v.stats = ['Reading the index from the drive'];
   v.settings = `${after(job)}${job.deep_scan ? ' · Deep scan BRU on' : ''}`;
   return v;
@@ -157,7 +151,7 @@ function flightView(s) {
 function renderPanes() {
   const fly = !!snap && IN_FLIGHT.has(snap.activity);
   $('flight').hidden = !fly;
-  $('drive-strip').hidden = fly;         /* the monitor heads the card; a stale strip ('Tape is loading') never sits above it */
+  $('drive-strip').hidden = fly;
   $('pane-scan').hidden = fly || driveTab !== 'scan';
   $('pane-restore').hidden = fly || driveTab !== 'restore';
 }
@@ -197,10 +191,6 @@ function renderScanPane(s) {
   $('deep-note').hidden = !$('deep-scan').checked || !!(t && t.format && t.format !== 'bru');
 }
 
-/* Every snapshot. While a job is in flight the panes are hidden behind the monitor, so their DOM is not
-   rebuilt on each progress tick; the next idle snapshot or a tab switch renders them in full. What a finished
-   job means for the restore queue and the tab count is noted on every snapshot regardless, so nothing is
-   missed in between. */
 function renderScanner(s) {
   snap = s;
   $('scanner').classList.remove('is-offline');
@@ -214,9 +204,6 @@ function renderScanner(s) {
   renderRestore();
 }
 
-/* A restore that finished since the last snapshot: trim the restore queue (a restore this page watched,
-   that succeeded). The first snapshot only records what has already finished, so a reload never acts on an
-   old summary. */
 function noteJobOutcome(s) {
   const lr = s.last_restore;
   if (lastRestoreSeen === undefined) lastRestoreSeen = lr ? lr.finished_at : null;
@@ -231,7 +218,6 @@ function noteJobOutcome(s) {
   renderTabCounts();
 }
 
-/* Restore (N): items in the restore queue. */
 function renderTabCounts() {
   const n = queue.length;
   $('tab-restore').textContent = n ? `Restore (${num(n)})` : 'Restore';
@@ -259,7 +245,6 @@ function renderLastScan(ls) {
     el('span', { class: 'secondary', text: ` ${ls.label || ''} · ${what}${alerts}${warn}` }));
 }
 
-/* ---------- log ---------- */
 function addLog(entry) {
   const list = $('log-lines');
   const atBottom = list.scrollTop + list.clientHeight >= list.scrollHeight - 4;
@@ -269,20 +254,16 @@ function addLog(entry) {
   if (atBottom) list.scrollTop = list.scrollHeight;
 }
 
-/* ---------- live events ---------- */
-/* Snapshots are numbered by the server as they are taken (DriveWorker.snapshot), but they are published
-   from several threads, so a lower-numbered one can arrive after a higher one: drop it. Equal numbers are the
-   same snapshot, so re-applying one is harmless. A restart resets the count, and hello resets it here. */
+/* Snapshots publish from several threads and can arrive out of order. Drop lower revisions. hello resets. */
 let appliedRev = 0;
 function connect() {
   const es = new EventSource('/api/events');
   es.addEventListener('hello', (e) => {
     const d = JSON.parse(e.data);
     appliedRev = d.revision || 0;
-    /* After a switch the server comes back on another catalog: start this page over. */
     if (d.catalog && catalog && d.catalog.catalog_id !== catalog.catalog_id) { location.reload(); return; }
     if (d.catalog && catalog && d.catalog.open !== catalog.open) { location.reload(); return; }
-    if (d.catalog) setCatalog(d.catalog);           // fresh recents and warnings after a reconnect
+    if (d.catalog) setCatalog(d.catalog);
     $('log-lines').replaceChildren();
     (d.log || []).forEach(addLog);
     renderScanner(d);
@@ -301,7 +282,7 @@ function connect() {
     loadShelf(); refreshFiles();
   });
   es.onerror = () => {
-    if (restarting) return;                  // the server is reopening on another catalog
+    if (restarting) return;
     $('drive-dot').className = 'dot bad';
     $('drive-text').textContent = 'Lost the connection to the catalog server. Retrying.';
     $('drive-note').textContent = '';
@@ -321,7 +302,6 @@ async function command(path, body) {
   }
 }
 
-/* The toggles remember their last setting. Auto-eject and Chime appear on both tabs and stay in step. */
 const TWIN = { 'auto-eject': ['r-auto-eject'], chime: ['r-chime'] };
 for (const id of ['auto-eject', 'chime', 'deep-scan']) {
   const boxes = [$(id), ...(TWIN[id] || []).map($)].filter(Boolean);
@@ -348,7 +328,6 @@ $('btn-stop').addEventListener('click', () => command('/api/drive/stop'));
 $('btn-check').addEventListener('click', () => command('/api/drive/check'));
 $('btn-eject').addEventListener('click', () => command('/api/drive/eject'));
 
-/* ---------- search ---------- */
 let searchTimer = null, searchCtl = null;
 
 function scheduleSearch() {
@@ -386,7 +365,7 @@ async function runSearch() {
 }
 
 function renderGroup(g) {
-  const gt = tapes.find((t) => t.tape_serial === g.tape_serial) || g;    // the shelf knows needs_deep_scan
+  const gt = tapes.find((t) => t.tape_serial === g.tape_serial) || g;
   const head = el('div', { class: 'group-head' },
     el('button', { class: 'link quiet subhead', type: 'button', text: g.barcode || g.tape_serial,
       onclick: () => openTape(g.tape_serial, '/') }),
@@ -423,11 +402,10 @@ function renderGroup(g) {
 $('q').addEventListener('input', scheduleSearch);
 $('format').addEventListener('change', runSearch);
 
-/* ---------- tape shelf ---------- */
-let tapes = [];             // server (manual) order; the All files tape menu uses it too
+let tapes = [];
 let openSerial = null;
-let panel = null;           // the open tape panel element, reused across shelf redraws
-let shelfPending = false;   // a catalog change arrived mid-drag; reload after the drop
+let panel = null;
+let shelfPending = false;
 
 async function loadShelf() {
   if (drag) { shelfPending = true; return; }
@@ -437,14 +415,14 @@ async function loadShelf() {
     $('shelf').replaceChildren(el('li', { class: 'empty secondary', text: `Could not load tapes: ${err.message}` }));
     return;
   }
-  if (drag) { shelfPending = true; return; }     // a drag began while we were fetching
+  if (drag) { shelfPending = true; return; }
   tapes = d.tapes;
   reconcileQueue();
   const prim = tapes.filter((t) => !t.mirror_of);
   const mirrors = tapes.length - prim.length;
   const files = prim.reduce((a, t) => a + (t.file_count || 0), 0);
   const size = prim.reduce((a, t) => a + (t.file_bytes || 0), 0);
-  $('shelf-summary').textContent = tapes.length       // physical cartridges; files counted once
+  $('shelf-summary').textContent = tapes.length
     ? `${plural(tapes.length, 'tape')}${mirrors ? `, ${plural(mirrors, 'mirror')}` : ''} · ` +
       `${plural(files, 'file')} · ${bytes(size)}` : '';
   if (openSerial && !tapes.some((t) => t.tape_serial === openSerial && !t.mirror_of)) closeTape();
@@ -457,8 +435,6 @@ async function loadShelf() {
   }
 }
 
-/* Shelf sorts. Manual is the saved order and the only one that can be rearranged,
-   so sorting A–Z never touches it. */
 const SHELF_SORTS = ['manual', 'az', 'za', 'written', 'scanned'];
 let shelfSort = SHELF_SORTS.includes(localStorage.getItem('lto.shelf-sort')) ? localStorage.getItem('lto.shelf-sort') : 'manual';
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
@@ -470,7 +446,7 @@ const stamp = (s) => {
 const newestFirst = (key) => (a, b) => {
   const x = stamp(a[key]), y = stamp(b[key]);
   if (x === y) return collator.compare(tapeName(a), tapeName(b));
-  if (x === null) return 1;                  // undated tapes last
+  if (x === null) return 1;
   if (y === null) return -1;
   return y - x;
 };
@@ -481,7 +457,6 @@ const SHELF_ORDER = {
   written: newestFirst('format_time'),
   scanned: newestFirst('scanned_at'),
 };
-/* The shelf lists primaries; each mirror cartridge sits inside its primary's row. */
 const shelfTapes = () => tapes.filter((t) => !t.mirror_of).sort(SHELF_ORDER[shelfSort]);
 const mirrorsOf = (t) => (t.mirrors || []).map((s) => tapes.find((x) => x.tape_serial === s)).filter(Boolean);
 
@@ -492,7 +467,6 @@ $('shelf-sort').addEventListener('change', () => {
   renderShelf();
 });
 
-/* TapeAlert flags arrive decoded from the server (lto_catalog.TAPE_ALERT_FLAGS); no table here. */
 const SEVERITY = { critical: 'Critical', warning: 'Warning', informational: 'Informational', unknown: 'Unknown' };
 function health(t) {
   const flags = t.tape_alert_flags || [];
@@ -553,22 +527,20 @@ function renderShelf() {
     if (t.tape_serial === openSerial && panel) li.append(panel);
     return li;
   }));
-  if (focused && focused.isConnected) focused.focus({ preventScroll: true });     // inside the panel
+  if (focused && focused.isConnected) focused.focus({ preventScroll: true });
   else if (focusRole && focusSerial) {
     const again = ul.querySelector(`li[data-serial="${CSS.escape(focusSerial)}"] > ${focusRole}`);
     if (again) again.focus({ preventScroll: true });
   }
 }
 
-/* ---------- manual reorder: drag the grip, or arrow keys on it ---------- */
-let drag = null;   // { serial, li, pointerId, startY, y, active, from, to, rule, raf, panelWasOpen }
+let drag = null;
 
 function shelfError(msg) {
   $('shelf-error').textContent = msg || '';
   $('shelf-error').hidden = !msg;
 }
 
-/* Keep one shelf row fixed on screen while the layout around it changes. */
 function holdRow(serial, change) {
   const row = () => $('shelf').querySelector(`li[data-serial="${CSS.escape(serial)}"]`);
   const before = row() ? row().getBoundingClientRect().top : null;
@@ -577,7 +549,6 @@ function holdRow(serial, change) {
   if (before !== null && r) window.scrollBy(0, r.getBoundingClientRect().top - before);
 }
 
-/* The caller has already applied `order` locally (optimistic); this persists it. */
 async function saveOrder(order) {
   try {
     await apiSend('POST', '/api/tapes/order', { order });
@@ -592,7 +563,6 @@ function manualOrder() { return shelfTapes().map((t) => t.tape_serial); }
 
 function shelfRows() { return [...$('shelf').children].filter((li) => li.dataset.serial); }
 
-/* Slot under the pointer: 0..n, the number of rows whose midpoint is above it. */
 function slotAt(y) {
   let slot = 0;
   for (const li of shelfRows()) {
@@ -633,7 +603,6 @@ function startDrag() {
   drag.raf = requestAnimationFrame(autoScroll);
 }
 
-/* End a drag: drop (commit) or cancel. Restores the panel under its own tape. */
 function endDrag(commit) {
   const d = drag;
   drag = null;
@@ -665,7 +634,7 @@ function onDragKey(e) {
 $('shelf').addEventListener('pointerdown', (e) => {
   const grip = e.target.closest('.grip');
   if (!grip || e.button !== 0 || drag || shelfSort !== 'manual' || readOnly()) return;
-  e.preventDefault();                       // no text selection, no native drag
+  e.preventDefault();
   const li = grip.closest('li');
   drag = { serial: grip.dataset.serial, li, pointerId: e.pointerId, startY: e.clientY, y: e.clientY, active: false };
   li.setPointerCapture(e.pointerId);
@@ -692,13 +661,12 @@ $('shelf').addEventListener('keydown', (e) => {
   if (from < 0 || to < 0 || to >= order.length) return;
   order.splice(to, 0, order.splice(from, 1)[0]);
   tapes.forEach((t) => { t.sort_order = order.indexOf(t.tape_serial) + 1; });
-  holdRow(grip.dataset.serial, renderShelf);      // renderShelf keeps the grip focused
+  holdRow(grip.dataset.serial, renderShelf);
   saveOrder(order);
 });
 
-/* ---------- tape panel: Finder-style browser ---------- */
 const PAGE = 200;
-let view = null;       // { serial, dir, offset }
+let view = null;
 let browseCtl = null;
 
 function closeTape() {
@@ -708,7 +676,7 @@ function closeTape() {
 
 async function openTape(serial, dir) {
   let t = tapes.find((x) => x.tape_serial === serial);
-  if (t && t.mirror_of) t = tapes.find((x) => x.tape_serial === t.mirror_of);    // a mirror opens its primary
+  if (t && t.mirror_of) t = tapes.find((x) => x.tape_serial === t.mirror_of);
   if (!t) return;
   serial = t.tape_serial;
   if (currentView !== 'shelf') showView('shelf');
@@ -743,7 +711,7 @@ function buildPanel(t) {
     status.textContent = 'Saving';
     try {
       const d = await apiSend('PATCH', `/api/tapes/${enc(t.tape_serial)}`, body);
-      p._synced = null;                   // take every value from the server, edited or not
+      p._synced = null;
       updatePanelHead(d.tape, p);
       status.textContent = 'Saved';
     } catch (err) {
@@ -799,8 +767,6 @@ function updatePanelHead(t, p = panel) {
   part(p, 'meta').textContent = bits.join(' · ');
   renderPanelMirrors(t, p);
 
-  /* Editor: refresh a field only if the user has not typed in it since the last sync.
-     A custom barcode or label shows what the tape itself says; clearing the field restores it. */
   const now = { barcode: t.barcode || '', label: t.label || '', notes: t.notes || '' };
   const raw = { barcode: t.raw_barcode, label: t.raw_label };
   for (const f of p._fields) {
@@ -836,7 +802,6 @@ async function browseTo(dir, offset) {
   renderPager(d);
 }
 
-/* Breadcrumbs for a folder path: root label, then one link per folder; the last is plain text. */
 function crumbNodes(rootLabel, dir, go) {
   const parts = dir === '/' ? [] : dir.slice(1).split('/');
   const crumb = (label, path, here) => here
@@ -857,9 +822,6 @@ function renderCrumbs(d) {
   part(panel, 'crumbs').replaceChildren(...crumbNodes(t.barcode || t.tape_serial, d.dir, (p) => browseTo(p, 0)));
 }
 
-/* One list primitive for folder listings and All files: name, size, a third column, modified,
-   then the Queue button (queue(e) -> { state, add, remove } or null).
-   Folders open with onDir; files toggle the attributes drawer. */
 function entryList(entries, { third, thirdHead, onDir, sub, queue: rowQueue }) {
   const head = el('div', { class: 'entry entry-head small secondary' },
     el('span', { text: 'Name' }), el('span', { class: 'num', text: 'Size' }),
@@ -883,7 +845,6 @@ function entryList(entries, { third, thirdHead, onDir, sub, queue: rowQueue }) {
   return [head, ul];
 }
 
-/* Shared pager: nothing when everything fits on one page. */
 function pagerNodes(total, offset, limit, go) {
   if (total <= limit) return [];
   const from = offset + 1, to = Math.min(offset + limit, total);
@@ -909,8 +870,6 @@ function renderPager(d) {
   part(panel, 'pager').replaceChildren(...pagerNodes(d.children, d.offset, d.limit, (o) => browseTo(d.dir, o)));
 }
 
-/* File drawer: the copies of this file (when the row is merged across tapes), then the
-   extended attributes of one copy. With several copies, any copy's attributes can be shown. */
 function toggleDrawer(li, e) {
   const open = li.querySelector('.drawer');
   if (open) { open.remove(); return; }
@@ -964,7 +923,7 @@ function attributeNodes(d, hasCopies, which) {
     let value = x.value ?? '';
     if (x.key === 'com.apple.FinderInfo') {
       value = finderInfo(value);
-      if (value === null) continue;           // all zeros: says nothing
+      if (value === null) continue;
     }
     shown++;
     dl.append(el('dt', { text: x.key }), el('dd', { class: HASH_KEY.test(x.key) ? 'hash' : null, text: value }));
@@ -974,8 +933,6 @@ function attributeNodes(d, hasCopies, which) {
     text: shown ? `${plural(shown, 'extended attribute')}${on}` : `No extended attributes${on}.` }), dl];
 }
 
-/* com.apple.FinderInfo arrives as "base64:...". All zeros -> null (drop it);
-   otherwise the classic 4-char type and creator codes. */
 function finderInfo(v) {
   if (!v.startsWith('base64:')) return v;
   let b;
@@ -991,7 +948,6 @@ function finderInfo(v) {
   return bits.length ? bits.join(', ') : 'Finder flags only, no type or creator';
 }
 
-/* Each mirror cartridge: its health and its own Remove. */
 function renderPanelMirrors(t, p) {
   const ms = mirrorsOf(t);
   const box = part(p, 'mirrors');
@@ -1008,7 +964,6 @@ function renderPanelMirrors(t, p) {
   ] : []));
 }
 
-/* What removing a tape does, in one line. */
 function removeConsequence(serial) {
   const t = tapes.find((x) => x.tape_serial === serial);
   if (!t) return '';
@@ -1020,7 +975,6 @@ function removeConsequence(serial) {
   return `Remove ${name} from the catalog?${what} Saved index is kept; the tape itself is untouched.`;
 }
 
-/* "Remove…" that expands in place into a two-step confirm. */
 function removeControl(serial, label) {
   const box = el('span', { class: 'confirm' });
   const idle = () => box.replaceChildren(el('button', { class: 'button button-sm danger', type: 'button', text: label,
@@ -1047,8 +1001,6 @@ function removeControl(serial, label) {
   return box;
 }
 
-/* A tape left the catalog (this tab or another): its queued items move to the promoted mirror,
-   by path (file ids differ between cartridges); the panel closes. */
 function tapeRemoved(serial, promoted) {
   if (openSerial === serial) closeTape();
   if (!promoted || !queue.some((q) => q.serial === serial)) return;
@@ -1057,13 +1009,12 @@ function tapeRemoved(serial, promoted) {
   queueChanged();
 }
 
-/* ---------- views: Tape shelf · All files ---------- */
 let currentView = 'shelf';
 
 function showView(name) {
   currentView = name;
   localStorage.setItem('lto.view', name);
-  $('view-shelf').hidden = name !== 'shelf';      // hidden, not destroyed: an open tape panel survives
+  $('view-shelf').hidden = name !== 'shelf';
   $('view-files').hidden = name !== 'files';
   $('catalog').dataset.view = name;
   for (const v of ['shelf', 'files']) {
@@ -1083,7 +1034,6 @@ $('tab-shelf').parentElement.addEventListener('keydown', (e) => {
   $(`tab-${keys[e.key]}`).focus();
 });
 
-/* ---------- all files: Folders (merged across tapes) · List ---------- */
 const FILES_PAGE = 100;
 const SORTS = {
   folders: [['name_asc', 'Name A–Z'], ['size_desc', 'Largest first'], ['size_asc', 'Smallest first'],
@@ -1099,7 +1049,6 @@ function cleanExt() {
   return $('f-ext').value.trim().toLowerCase().replace(/^\.+/, '');
 }
 
-/* Tape, extension, sort and folder: the same scope for the listing and the CSV export. */
 function filesParams() {
   const p = new URLSearchParams();
   if ($('f-tape').value) p.set('tape', $('f-tape').value);
@@ -1114,8 +1063,6 @@ function updateExportLink() {
   $('export-csv').href = `/api/files.csv?${filesParams()}`;
 }
 
-/* Folders browses one folder at a time; List shows every file under the current folder.
-   An extension only makes sense as a list, so Folders clears it. */
 function setMode(mode) {
   files.mode = mode;
   $('mode-folders').setAttribute('aria-pressed', String(mode === 'folders'));
@@ -1170,7 +1117,7 @@ async function loadFiles(offset) {
   }
   if (ctl !== files.ctl) return;
   const total = folders ? d.children : d.total_count;
-  if (d.offset > 0 && d.offset >= total) {      // the list shrank under us: step back
+  if (d.offset > 0 && d.offset >= total) {
     loadFiles(Math.max(0, Math.ceil(total / d.limit) - 1) * d.limit);
     return;
   }
@@ -1181,7 +1128,6 @@ async function loadFiles(offset) {
   }));
 }
 
-/* Tape column for merged rows: one or two barcodes as links to that tape, else 'N tapes'. */
 function tapeCell(e) {
   const ts = e.tapes || e.copies.map((c) => ({ tape_serial: c.tape_serial, barcode: c.barcode || c.tape_serial }));
   if (ts.length > 2) return el('span', { text: e.tape_label, title: ts.map((t) => t.barcode).join(', ') });
@@ -1219,7 +1165,6 @@ function renderFileList(d) {
   }) : []));
 }
 
-/* Catalog changed: refresh now if visible, otherwise on the next visit. */
 function refreshFiles() {
   if (currentView === 'files') loadFiles(files.offset);
   else files.stale = true;
@@ -1232,7 +1177,7 @@ function renderFileMenus() {
     sel.value = [...sel.options].some((o) => o.value === keep) ? keep : '';
   };
   fill($('f-tape'), [el('option', { value: '', text: 'All tapes' })],
-    tapes.filter((t) => !t.mirror_of)      // a mirror's files are listed under its primary
+    tapes.filter((t) => !t.mirror_of)
       .map((t) => [t.tape_serial, [t.barcode || t.tape_serial, t.label].filter(Boolean).join('  ')]));
   updateExportLink();
 }
@@ -1240,7 +1185,7 @@ function renderFileMenus() {
 $('f-tape').addEventListener('change', filtersChanged);
 $('f-sort').addEventListener('change', () => { files.sort[files.mode] = $('f-sort').value; filtersChanged(); });
 $('f-ext').addEventListener('input', () => {
-  if (cleanExt() && files.mode === 'folders') setMode('list');     // visible: the switch moves to List now
+  if (cleanExt() && files.mode === 'folders') setMode('list');
   clearTimeout(extTimer);
   extTimer = setTimeout(filtersChanged, 250);
 });
@@ -1255,15 +1200,11 @@ for (const mode of ['folders', 'list']) {
 }
 setMode('folders');
 
-/* ---------- restore queue ---------- */
-/* Items: { serial, barcode, type: 'tape'|'dir'|'file', path, file_id, size_bytes, file_count }.
-   Kept in localStorage so a reload, or a tape swap that takes a while, never loses the queue. */
-/* One queue per catalog (QUEUE_KEY_PREFIX.<catalog id>): items carry file ids, and the same id is a different
-   file in another catalog. A queue saved under the bare prefix moves, once, to the first catalog that opens. */
+/* One queue per catalog (QUEUE_KEY_PREFIX.<catalog id>) because file ids are catalog-local. */
 const QUEUE_KEY_PREFIX = 'lto.restore-queue';
 const DEST_KEY = 'lto.restore-dest';
 const DEFAULT_DEST = '~/Desktop/LTO Restores';
-let queueKey = null;        // null while no catalog is open: nothing is saved
+let queueKey = null;
 let queue = [];
 
 function loadQueue(catalogId) {
@@ -1275,14 +1216,11 @@ function loadQueue(catalogId) {
   }
   try { const q = JSON.parse(localStorage.getItem(queueKey) || '[]'); queue = Array.isArray(q) ? q : []; }
   catch (err) { queue = []; }
-  queue = mergeItems([], queue);      // drop saved items a queued folder or tape already covers
+  queue = mergeItems([], queue);
 }
 const itemKey = (q) => `${q.serial}|${q.type}|${q.type === 'file' ? (q.file_id != null ? q.file_id : `p:${q.path}`)
   : (q.type === 'tape' ? '' : q.path)}`;
-/* An index over the queue, rebuilt whenever `queue` is a different array. Every change reassigns
-   `queue` (mergeItems and filter return new arrays; nothing mutates it in place), so array identity
-   is the whole invalidation rule. keys: every itemKey; tapes: serial -> queued whole tape;
-   dirs: serial -> (path -> queued folder). */
+/* Rebuilt when `queue` is a different array. queue is never mutated in place. */
 let qIdxFor = null, qIdx = null;
 function qIndex() {
   if (queue !== qIdxFor) {
@@ -1304,12 +1242,10 @@ const queueHas = (item) => qIndex().keys.has(itemKey(item));
 const restorable = (t) => !!t && (t.format === 'ltfs' || (t.format === 'bru' && !t.needs_deep_scan));
 const tapeItem = (t) => ({ serial: t.tape_serial, barcode: tapeName(t), type: 'tape', size_bytes: t.file_bytes, file_count: t.file_count });
 
-/* Containment. A queued whole tape, or a queued folder, already includes everything under it
-   on that tape. coveringItem: the queued item that includes this one (never the item itself). */
 const isUnder = (path, dir) => path !== dir && (dir === '/' || path.startsWith(dir + '/'));
 function coveringItem(item, list = queue) {
   if (item.type === 'tape') return null;
-  if (list === queue) {                 // O(depth): the tape, then each ancestor folder, by lookup
+  if (list === queue) {
     const { tapes, dirs } = qIndex();
     const tape = tapes.get(item.serial);
     if (tape) return tape;
@@ -1325,12 +1261,9 @@ function coveringItem(item, list = queue) {
   return list.find((q) => q.serial === item.serial &&
     (q.type === 'tape' || (q.type === 'dir' && isUnder(item.path, q.path)))) || null;
 }
-/* q is narrower than item: on the same tape and inside it. */
 const within = (q, item) => q.serial === item.serial && itemKey(q) !== itemKey(item) &&
   (item.type === 'tape' ? true : item.type === 'dir' && q.type !== 'tape' && isUnder(q.path, item.path));
 
-/* Add items, skipping any already included; a tape or folder replaces the narrower items it
-   includes, so the queue (and the Restore (N) count) never holds anything twice. */
 function mergeItems(list, items) {
   for (const it of items) {
     if (!it || list.some((q) => itemKey(q) === itemKey(it)) || coveringItem(it, list)) continue;
@@ -1356,10 +1289,8 @@ function removeFromQueue(pred) {
   queueChanged();
 }
 
-/* 'queued' (in the queue itself), 'covered' (inside a queued folder or tape) or 'none'. */
 const itemState = (item) => (queueHas(item) ? 'queued' : coveringItem(item) ? 'covered' : 'none');
 
-/* A search match as a queue item. Folders get their size filled in afterwards. */
 function matchItem(g, f) {
   return f.is_dir
     ? { serial: g.tape_serial, barcode: g.barcode || g.tape_serial, type: 'dir', path: f.path, size_bytes: null, file_count: null }
@@ -1367,7 +1298,6 @@ function matchItem(g, f) {
 }
 const fileItem = (t, fid, path, size) => ({ serial: t.tape_serial, barcode: tapeName(t), type: 'file', path, file_id: fid, size_bytes: size });
 const dirItem = (t, path, size, count) => ({ serial: t.tape_serial, barcode: tapeName(t), type: 'dir', path, size_bytes: size, file_count: count });
-/* The row's own item: a file or folder on one tape. */
 const entryItem = (t, e) => (e.is_dir ? dirItem(t, e.path, e.size_bytes, e.file_count) : fileItem(t, e.id, e.path, e.size_bytes));
 
 function fileQueueLink(fid, t, path, size) {
@@ -1381,11 +1311,7 @@ function fileQueueLink(fid, t, path, size) {
   });
 }
 
-/* One path merged across tapes (All files, Folders): restore one copy per distinct content.
-   cands: [{ item, content }] in shelf order; equal `content` means the tapes hold the same thing
-   (an A/B mirror), so one copy is enough. Unrelated folders that only share a path (/Volumes on
-   different tapes) differ in content and each gets queued. Within a group the copy already in
-   the queue wins, then the tape in the drive, then shelf order. */
+/* Equal `content` means the same data (A/B mirror). Queue one copy per content group. */
 function contentGroups(cands) {
   const groups = new Map();
   for (const c of cands) {
@@ -1416,16 +1342,13 @@ function mergedQueue(cands) {
 }
 const shelfIndex = (serial) => { const i = tapes.findIndex((t) => t.tape_serial === serial); return i < 0 ? Infinity : i; };
 
-/* Merged folder: each tape's own file count and bytes say whether two tapes hold the same folder. */
 function mergedDirQueue(e) {
   return mergedQueue((e.tapes || [])
     .map((x) => ({ x, t: tapes.find((t) => t.tape_serial === x.tape_serial) }))
     .filter(({ t }) => restorable(t))
     .map(({ x, t }) => ({ item: dirItem(t, e.path, x.total_bytes ?? null, x.file_count ?? null),
-      // no per-tape stats: treat each tape as distinct rather than risk skipping one
       content: x.file_count == null ? `tape:${x.tape_serial}` : `${x.file_count}|${x.total_bytes}` })));
 }
-/* Merged file: copies with the same size and modification time are the same file. */
 function mergedFileQueue(e) {
   return mergedQueue((e.copies || []).slice().sort((a, b) => shelfIndex(a.tape_serial) - shelfIndex(b.tape_serial))
     .map((c) => ({ c, t: tapes.find((t) => t.tape_serial === c.tape_serial) }))
@@ -1438,8 +1361,6 @@ const singleQueue = (item) => ({
   remove: () => removeFromQueue((q) => itemKey(q) === itemKey(item)),
 });
 
-/* The rightmost Queue / Queued button on a list row. q: { state(), add(), remove() } or null
-   (nothing restorable here: an empty cell keeps the column). Redrawn in place on every queue change. */
 function queueButton(q, name) {
   if (!q) return el('span', { class: 'qcell', 'aria-hidden': 'true' });
   const b = el('button', { class: 'qbtn', type: 'button' });
@@ -1471,14 +1392,12 @@ async function fillFolderSizes() {
     try {
       const d = await apiGet(`/api/tapes/${enc(q.serial)}/browse?dir=${enc(q.path)}&limit=1`);
       q.size_bytes = d.total_bytes; q.file_count = d.file_count;
-    } catch (err) { /* stays unknown */ }
+    } catch (err) { }
     delete q._filling;
   }
   queueChanged();
 }
 
-/* "Add to restore queue" ⇄ "In queue · Remove from queue", updated in place wherever it appears.
-   The row buttons share the registry; drawn nodes that left the page are dropped. */
 const queueLinks = new Set();
 function queueLink(opts) {
   const node = el('span', { class: 'queue-link small' });
@@ -1509,7 +1428,6 @@ function refreshQueueLinks() {
   }
 }
 
-/* ---------- drive box tabs: Scan · Restore ---------- */
 const DRIVE_TABS = ['scan', 'restore'];
 let driveTab = DRIVE_TABS.includes(localStorage.getItem('lto.drive-tab')) ? localStorage.getItem('lto.drive-tab') : 'scan';
 
@@ -1535,9 +1453,8 @@ $('tab-scan').parentElement.addEventListener('keydown', (e) => {
   $(`tab-${to}`).focus();
 });
 
-/* ---------- restore tab ---------- */
-let lastRestoreSeen;        // finished_at of the last restore summary we have acted on
-let restoreWatched = false; // this page saw a restore running (or started one): act on its summary
+let lastRestoreSeen;
+let restoreWatched = false;
 
 const nameOf = (serial) => {
   const t = tapes.find((x) => x.tape_serial === serial);
@@ -1545,7 +1462,6 @@ const nameOf = (serial) => {
   return t ? tapeName(t) : (q && q.barcode) || serial;
 };
 const loadedSerial = () => (snap && snap.drive.state === 'ready' && snap.drive.tape ? snap.drive.tape.tape_serial : null);
-/* The primary whose files the loaded cartridge holds: itself, or the tape it mirrors. */
 function loadedPrimary() {
   const s = loadedSerial();
   const t = s && tapes.find((x) => x.tape_serial === s);
@@ -1556,8 +1472,6 @@ const mirrorNames = (serial) => {
   return t ? mirrorsOf(t).map(tapeName) : [];
 };
 
-/* After every successful shelf load: items queued under a tape that is now a mirror move to its
-   primary (by path), and items for tapes no longer in the catalog are dropped. */
 function reconcileQueue() {
   const known = new Map(tapes.map((t) => [t.tape_serial, t]));
   let changed = false;
@@ -1573,7 +1487,6 @@ function reconcileQueue() {
   if (changed) { queue = mergeItems([], next); queueChanged(); }
 }
 
-/* Tapes in queue order, the one in the drive (or the tape it mirrors) first. */
 function neededTapes() {
   const order = [...new Set(queue.map((q) => q.serial))];
   const loaded = loadedPrimary();
@@ -1685,7 +1598,6 @@ $('restore-choose').addEventListener('click', async () => {
   }
 });
 $('restore-clear').addEventListener('click', () => removeFromQueue(() => true));
-/* Items are queued under the primary; the server accepts the primary or any of its mirrors in the drive. */
 $('btn-restore').addEventListener('click', async () => {
   if (!snap) return;
   const serial = loadedPrimary();
@@ -1698,7 +1610,6 @@ $('btn-restore').addEventListener('click', async () => {
   });
 });
 
-/* ---------- file pickers: native panels inside LTO App.app, AppleScript through the server in a browser ---------- */
 const bridge = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.lto;
 let bridgeSeq = 0;
 const SERVER_PICKERS = {
@@ -1713,10 +1624,9 @@ async function pick(cmd, opts = {}) {
   return SERVER_PICKERS[cmd](opts);
 }
 
-/* ---------- catalog: which one is open, the masthead menu, welcome, export ---------- */
 const READ_ONLY = 'This catalog is read-only';
-let catalog = null;          // /api/catalog; { open: true, fixed: true } from a server without it (one fixed catalog)
-let restarting = false;      // a switch is under way: the server is about to come back on another catalog
+let catalog = null;
+let restarting = false;
 const readOnly = () => !!(catalog && catalog.readonly);
 
 function setCatalog(c) {
@@ -1729,11 +1639,9 @@ function setCatalog(c) {
   $('sync-warning').hidden = !c.sync_warning;
   $('sync-warning').textContent = c.sync_warning || '';
   if (c.fixed) return;
-  /* The app's File > Open Recent reads this cached list, so opening that menu does no I/O. Fire and
-     forget: an app without the 'recent' command answers "unknown command", which must never stop the page. */
   if (bridge) {
     try { Promise.resolve(bridge.postMessage({ cmd: 'recent', items: c.recent || [] })).catch(() => {}); }
-    catch (err) { /* nothing to do: the menu just stays as it was */ }
+    catch (err) { }
   }
   $('catalog-button').textContent = `Catalog: ${c.name || ''}${c.readonly ? ' (read-only)' : ''} ▾`;
   $('catalog-button').title = c.db_path || '';
@@ -1758,10 +1666,9 @@ function recentItem(r) {
 
 async function loadCatalog() {
   try { return await apiGet('/api/catalog'); }
-  catch (err) { return { open: true, fixed: true, catalog_id: null }; }    // no /api/catalog: one fixed catalog
+  catch (err) { return { open: true, fixed: true, catalog_id: null }; }
 }
 
-/* Every catalog change restarts the server on the new file; the SSE hello then reloads this page. */
 function catalogStatus(msg, isError) {
   for (const id of ['menu-status', 'welcome-status']) {
     $(id).textContent = msg || '';
@@ -1777,9 +1684,6 @@ async function catalogRequest(path, body, doing) {
     if (d.restarting) {
       restarting = true;
       $('catalog-button').textContent = doing;
-      /* No reload timer: opening (or upgrading) a big catalog can take longer than any fixed wait, and a
-         reload into a server that isn't listening yet lands on a blank page. EventSource keeps retrying;
-         the new server's hello reloads this page. */
     } else catalogStatus('');
   } catch (err) {
     catalogStatus(err.message, true);
@@ -1805,7 +1709,6 @@ function revealCatalog(path) {
   apiSend('POST', '/api/catalog/reveal', path ? { path } : {}).catch((err) => catalogStatus(err.message, true));
 }
 
-/* The masthead menu: Escape or a click elsewhere closes it; arrow keys move between items. */
 const menuItems = () => [...$('catalog-popover').querySelectorAll('[role="menuitem"]:not(:disabled)')];
 function openMenu() {
   $('catalog-popover').hidden = false;
@@ -1837,7 +1740,6 @@ $('menu-export').addEventListener('click', () => { closeMenu(); showExport(); })
 $('welcome-new').addEventListener('click', newCatalog);
 $('welcome-open').addEventListener('click', openCatalog);
 
-/* Export copy: a browse-only .db, or a folder with the tape indexes so the copy can restore too. */
 let exportedPath = null;
 const exportKind = () => document.querySelector('input[name="export-kind"]:checked').value;
 
@@ -1850,7 +1752,7 @@ async function showExport() {
       'Search and browse every tape; restoring needs the tape indexes.';
     $('export-folder-note').textContent = `The database and its tape indexes${c.db_bytes != null ? `, about ${
       bytes(c.db_bytes + (c.index_bytes || 0))}` : ''}. Needed to restore.`;
-  } catch (err) { /* the notes keep their general wording */ }
+  } catch (err) { }
 }
 $('export-close').addEventListener('click', () => { $('export-sheet').hidden = true; });
 $('export-sheet').addEventListener('keydown', (e) => {
@@ -1887,7 +1789,6 @@ $('export-go').addEventListener('click', async () => {
   }
 });
 
-/* LTO App.app's menu bar calls this (File and Edit menus). */
 window.ltoMenu = (action, arg) => {
   const open = catalog && catalog.open;
   if (action === 'new') newCatalog();
@@ -1898,7 +1799,6 @@ window.ltoMenu = (action, arg) => {
   else if (action === 'find' && open) { $('q').focus(); $('q').select(); }
 };
 
-/* ---------- start ---------- */
 (async () => {
   setCatalog(await loadCatalog());
   showView(localStorage.getItem('lto.view') === 'files' ? 'files' : 'shelf');

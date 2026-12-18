@@ -1,33 +1,21 @@
 /*
- * lto_sim.h — a CDB-level LTO-5 tape simulator, for tests. Included by lto_scsi.h only.
+ * CDB-level LTO-5 simulator for tests. LTO_SIM_TAPE=<dir> routes scsi_once() here instead of IOKit.
+ * Implements no write commands. Record files are opened O_RDONLY. Unsupported opcodes: 5/20/00.
  *
- * LTO_SIM_TAPE=<dir> makes scsi_once() hand every CDB to sim_exec() instead of IOKit, so every
- * real code path runs: CDB builders, the allowlist, sense parsing, the scanner, deep scan, restore.
- * IOKit is never touched in sim mode. Read-only: it implements no command that writes, and opens the
- * tape's record files O_RDONLY, so a test can never change its fixture's data. Tapes are built by
- * tests/sim_suite.py (TapeImage) straight into the files below.
+ * <dir>/current          symlink to the loaded tape folder (absent: <dir> is the tape)
+ * <dir>/unloaded         present: no tape loaded (UNLOAD creates it)
+ * <dir>/becoming_ready   N: next N medium commands return 2/04/01
+ * Missing tape folder: factory-blank cartridge.
  *
- * <dir> is the drive. If <dir>/current is a symlink to another folder, that folder is the loaded
- * tape; otherwise <dir> itself is the tape. <dir>/unloaded means no tape in the drive (UNLOAD makes
- * it; delete it to "insert" the tape again). <dir>/becoming_ready holding a number N makes the next N
- * medium commands answer 2/04/01 (a cartridge still loading). A missing tape folder is a factory-blank
- * cartridge (no partitions, nothing on it).
- *
- * Tape folder:
- *   config     key=value, edited by hand or a test (read on every open):
- *              capacity_mib (blank single partition), eom_at_bytes / eom_at_mib (early warning on
- *              the last partition), wp, density, worm, serial, ua_at_op
- *   state      "key value" lines: nparts, cap0, cap1 (bytes), serial, vcr, position and mode settings
- *              (part, blk, buffered, blocklen, dce), loads, written_life, and MAM attributes as
- *              "attr <part> <id hex> <format> <value hex>": part -1 for host attributes, except 0x080C
- *              (VCI) on its own partition. The simulator saves position and counters here.
- *   pN.dat     partition N's records, back to back
- *   pN.idx     one 16-byte entry per logical object: offset(8) length(4) type(4: 0 data, 1 filemark)
- * Environment overrides (per process): LTO_SIM_UA_AT_OP (UNIT ATTENTION on the Nth command, like a
- * bus reset), LTO_SIM_EOM_AT_BYTES.
- *
- * Commands: TEST UNIT READY, REWIND, READ(6), SPACE(6), INQUIRY, MODE SENSE(6/10), LOAD/UNLOAD,
- * READ POSITION (long), LOG SENSE (0x31), READ ATTRIBUTE, LOCATE(16). Anything else: 5/20/00.
+ * Tape folder (built by tests/sim_suite.py):
+ *   config   key=value, read on every open: capacity_mib, eom_at_bytes | eom_at_mib, wp, density,
+ *            worm, serial, ua_at_op
+ *   state    "key value": nparts, cap0, cap1, serial, vcr, part, blk, buffered, blocklen, dce, loads,
+ *            written_life, "attr <part> <id hex> <format> <value hex>"
+ *            (part -1: host attribute, except 0x080C which uses its own partition)
+ *   pN.dat   partition N records, back to back
+ *   pN.idx   16 B per logical object: offset(8) length(4) type(4: 0 data, 1 filemark)
+ * Env: LTO_SIM_UA_AT_OP (UNIT ATTENTION on the Nth command), LTO_SIM_EOM_AT_BYTES.
  */
 #include <sys/file.h>
 #include <limits.h>
@@ -43,11 +31,9 @@ static struct {
     char root[PATH_MAX], tape[PATH_MAX];
     int lockfd, fd_dat[2], fd_idx[2];
     uint64_t nrec[2], used[2];
-    /* config */
     uint64_t cfg_cap_single, eom_at;
     int wp, density, worm;
     long ua_at_op, ops;
-    /* state */
     int nparts, part, buffered, dce, unloaded, loading;
     uint64_t blk, cap[2], written_life, loads;
     uint32_t blocklen, vcr;
@@ -59,7 +45,6 @@ static uint64_t sim_u64(const char *s) { return s ? strtoull(s, NULL, 0) : 0; }
 
 static void sim_path(char *out, size_t n, const char *base, const char *name) { snprintf(out, n, "%s/%s", base, name); }
 
-/* key=value / "key value" lines -> callback */
 static void sim_kv(const char *path, void (*fn)(const char *k, const char *v))
 {
     FILE *f = fopen(path, "r");
@@ -166,7 +151,7 @@ static int sim_rec_get(int p, uint64_t i, sim_rec *r)
     return pread(S.fd_idx[p], r, sizeof *r, (off_t)(i * sizeof *r)) == (ssize_t)sizeof *r ? 0 : -1;
 }
 
-/* Returns 0, or -1 when the tape folder is held by another process (like ObtainExclusiveAccess: busy). */
+/* -1 when another process holds the tape folder lock. */
 static int sim_open(const char *root)
 {
     memset(&S, 0, sizeof S);
@@ -190,7 +175,6 @@ static int sim_open(const char *root)
     FILE *lf = fopen(path, "r");
     if (lf) { if (fscanf(lf, "%d", &S.loading) != 1) S.loading = 0; fclose(lf); }
 
-    /* defaults: a factory-blank LTO-5 data cartridge */
     S.density = 0x58; S.buffered = 1; S.nparts = 1; S.blocklen = 0; S.dce = 1; S.vcr = 1;
     sim_path(path, sizeof path, S.tape, "config");
     sim_kv(path, sim_cfg);
@@ -227,7 +211,6 @@ static void sim_close(void)
     S.on = 0;
 }
 
-/* ---- sense ---- */
 static void sim_sense(scsi_result *r, int key, int asc, int ascq, int fm, int eom, int ili, int64_t info)
 {
     r->status = kSCSITaskStatus_CHECK_CONDITION;
@@ -256,7 +239,6 @@ static uint64_t sim_file_no(int p, uint64_t blk)
     return n;
 }
 
-/* ---- MAM ---- */
 static sim_attr *sim_attr_find(int part, unsigned id)
 {
     for (int i = 0; i < S.nattr; i++) if (S.attr[i].id == id && S.attr[i].part == part) return &S.attr[i];
@@ -330,7 +312,6 @@ static size_t sim_mam(int part, unsigned first, uint8_t *out)
     return n + 4;
 }
 
-/* ---- mode pages ---- */
 static size_t sim_page(int page, int pc, uint8_t *b)
 {
     if (page == 0x0F) {
@@ -392,7 +373,6 @@ static void sim_logsense(scsi_result *r, uint8_t *out, uint64_t alloc, int page)
     r->status = kSCSITaskStatus_GOOD; r->realized = give;
 }
 
-/* ---- motion ---- */
 static void sim_space(scsi_result *r, int code, int32_t count)
 {
     int p = S.part;

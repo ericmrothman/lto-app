@@ -69,7 +69,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(path, content='files', c
 CREATE INDEX IF NOT EXISTS files_size ON files(size_bytes) WHERE is_dir = 0;
 """
 
-# v2: recursive totals per folder path ('/' is the tape root), so browsing never sums a subtree.
 SCHEMA_V2 = """
 CREATE TABLE IF NOT EXISTS dir_stats (
     tape_serial TEXT NOT NULL REFERENCES tapes(tape_serial) ON DELETE CASCADE,
@@ -81,14 +80,14 @@ CREATE TABLE IF NOT EXISTS dir_stats (
 ) WITHOUT ROWID;
 """
 
-# v3: folder lookups lead with parent_dir, so one folder merges across every tape.
+# v3: files_dir leads with parent_dir so one folder merges across tapes.
 SCHEMA_V3 = """
 DROP INDEX IF EXISTS files_parent;
 CREATE INDEX IF NOT EXISTS files_dir ON files(parent_dir, tape_serial);
 CREATE INDEX IF NOT EXISTS dir_stats_path ON dir_stats(path);
 """
 
-# v4: user_barcode / user_label / sort_order belong to the UI (scans never write them); read through tapes_v.
+# v4: user_barcode, user_label, sort_order are UI-owned (scans never write them). Read via tapes_v.
 SCHEMA_V4_COLS = (("user_barcode", "TEXT"), ("user_label", "TEXT"), ("sort_order", "INTEGER"))
 TAPES_VIEW = """
 DROP VIEW IF EXISTS tapes_v;
@@ -105,11 +104,11 @@ CREATE VIEW tapes_v AS SELECT
 FROM tapes;
 """
 
-# v5: a mirror keeps its tape row but no files rows; no ON DELETE, so delete_tape promotes a mirror first.
+# v5: mirrors have no files rows. mirror_of has no ON DELETE, so delete_tape promotes a mirror first.
 SCHEMA_V5_COLS = (("content_hash", "TEXT"), ("mirror_of", "TEXT REFERENCES tapes(tape_serial)"))
 
-# v7: storage only (external-content files_fts on path, files_size), so a v6 catalog still answers every query.
-# files_fts is kept in step by hand: remove a tape's rows from it while files still holds their paths.
+# v7: storage only (external-content files_fts, files_size). A v6 catalog still answers every query.
+# files_fts is external-content. Delete its rows before the files rows go.
 SCHEMA_V7 = """
 DROP TABLE IF EXISTS files_fts;
 CREATE VIRTUAL TABLE files_fts USING fts5(path, content='files', content_rowid='id',
@@ -121,16 +120,12 @@ FTS_DELETE_TAPE = ("INSERT INTO files_fts(files_fts, rowid, path) SELECT 'delete
                    "WHERE tape_serial = ?")
 FTS_INSERT_TAPE = "INSERT INTO files_fts (rowid, path) SELECT id, path FROM files WHERE tape_serial = ?"
 
-# --------------------------------------------------------------------------- #
-# Content hash: what makes two tapes mirrors
-# --------------------------------------------------------------------------- #
-# v1 hashes skipped .DS_Store and three root folders; v2 skips all common.is_ignored_junk litter at any depth
-# (the rule restore uses), so a copy without ._* or Icon\r files still matches. Schema 6 rehashed to v2.
+# Hash v2 skips is_ignored_junk at any depth (v1 skipped .DS_Store and 3 root folders). Schema 6 rehashed.
 HASH_VERSION = "v2"
 
 
 def hash_tuple(path, size, mtime):
-    """(path, size, whole seconds of mtime) - whole seconds so LTFS (ns) and BRU (s) compare."""
+    # whole-second mtime so LTFS (ns) and BRU (s) compare
     ep = iso_epoch(mtime)
     return (path, size or 0, int(math.floor(ep)) if ep is not None else "")
 
@@ -140,7 +135,6 @@ def _sort_key(t):
 
 
 def hash_of_tuples(tuples):
-    """'v2:<sha256>' over the sorted tuples, or None when there are no files (empty tapes never match)."""
     if not tuples:
         return None
     h = hashlib.sha256()
@@ -150,7 +144,6 @@ def hash_of_tuples(tuples):
 
 
 def content_hash(rows):
-    """Content hash of a tape's files. rows: mappings with path, name, is_dir, size_bytes, mtime."""
     return hash_of_tuples([hash_tuple(r["path"], r["size_bytes"], r["mtime"]) for r in rows
                            if not r["is_dir"] and not common.is_ignored_junk(r["path"])])
 
@@ -166,14 +159,14 @@ def _run_script(conn, sql):
             conn.execute(stmt)
 
 
-_BRU_BACKFILLED = False      # the silent BRU backfill runs once per process
+_BRU_BACKFILLED = False
 
-APPLICATION_ID = 0x4C544F43  # 'LTOC' in the SQLite header: this file is an LTO catalog
+APPLICATION_ID = 0x4C544F43  # 'LTOC'
 META_SCHEMA = "CREATE TABLE IF NOT EXISTS catalog_meta (key TEXT PRIMARY KEY, value TEXT)"
 
 
 class CatalogError(ValueError):
-    """The file cannot be opened as a catalog: missing, not a catalog, or from a newer version."""
+    pass
 
 
 class CatalogConnection(sqlite3.Connection):
@@ -185,7 +178,7 @@ def conn_readonly(conn):
 
 
 def _connect(target, uri=False):
-    conn = sqlite3.connect(target, uri=uri, isolation_level=None,   # explicit BEGIN/COMMIT
+    conn = sqlite3.connect(target, uri=uri, isolation_level=None,
                            timeout=30.0, check_same_thread=False, factory=CatalogConnection)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 30000")
@@ -197,10 +190,8 @@ def _ro_uri(path, immutable=False):
 
 
 def _inspect(path):
-    """Look at an existing file read-only, without writing a byte: (application_id, user_version, has tapes).
-    Raises CatalogError if it is not an SQLite database."""
     last = None
-    for immutable in (False, True):      # immutable: a WAL file on a read-only volume with no -shm beside it
+    for immutable in (False, True):  # immutable fallback for WAL on a read-only volume with no -shm
         try:
             c = sqlite3.connect(_ro_uri(path, immutable), uri=True, timeout=30.0)
         except sqlite3.Error as e:
@@ -219,17 +210,11 @@ def _inspect(path):
 
 
 def _writable(path):
-    """A WAL catalog needs to write the file and create -wal / -shm beside it."""
+    # WAL needs to create -wal and -shm in the parent folder
     return os.access(path, os.W_OK) and os.access(Path(path).parent, os.W_OK)
 
 
 def open_db(path=None, backfill=True, create=False):
-    """Open (and migrate) a catalog. Raises CatalogError instead of exiting, so a server thread survives.
-    An existing file is checked before anything is written: it must carry our application_id or have
-    a tapes table. A file this process cannot write opens read-only (conn_readonly(conn) is True).
-    create=True makes a new, empty catalog when the file does not exist yet.
-    backfill=False skips the silent once-per-process BRU backfill, for callers that run backfill_bru
-    themselves (the `backfill` command, with output)."""
     path = Path(path or common.DB_PATH or "")
     if not str(path) or str(path) == ".":
         raise CatalogError("No catalog is open")
@@ -268,15 +253,13 @@ def open_db(path=None, backfill=True, create=False):
 
 
 def open_reader(path):
-    """A read-only connection for the server's reader pool: never writes, never migrates. Falls back to
-    immutable like _open_readonly (a WAL catalog on a read-only volume with no -shm)."""
     last = None
     for immutable in (False, True):
         try:
             conn = _connect(_ro_uri(path, immutable), uri=True)
             conn.execute("PRAGMA query_only = 1")
             conn.execute("PRAGMA temp_store = MEMORY")
-            conn.execute("PRAGMA cache_size = -65536")          # 64 MiB of page cache per connection
+            conn.execute("PRAGMA cache_size = -65536")
             conn.execute("PRAGMA mmap_size = 1073741824")
             conn.execute("SELECT 1 FROM tapes LIMIT 1")
             conn.readonly = True
@@ -288,7 +271,7 @@ def open_reader(path):
 
 def _open_readonly(path, ver):
     last = None
-    if ver < 6:            # v7 changed storage only: a v6 copy on read-only media answers every query
+    if ver < 6:  # v6 is read-compatible (v7 changed storage only)
         raise CatalogError(f"{path.name} is read-only and was made by an older version; "
                            f"copy it to a folder you can write to and open the copy")
     for immutable in (False, True):
@@ -308,7 +291,7 @@ def _migrate(conn):
         return
     conn.execute("BEGIN IMMEDIATE")
     try:
-        ver = start_ver = conn.execute("PRAGMA user_version").fetchone()[0]   # another process may have migrated
+        ver = start_ver = conn.execute("PRAGMA user_version").fetchone()[0]  # another process may have migrated
         if ver >= SCHEMA_VERSION:
             conn.execute("COMMIT")
             return
@@ -335,20 +318,17 @@ def _migrate(conn):
             for col, typ in SCHEMA_V5_COLS:
                 if col not in have:
                     conn.execute(f"ALTER TABLE tapes ADD COLUMN {col} {typ}")
-            # Backfill every tape's hash; link nothing (existing tapes stay as they are).
             for (serial,) in conn.execute("SELECT tape_serial FROM tapes").fetchall():
                 conn.execute("UPDATE tapes SET content_hash = ? WHERE tape_serial = ?",
                              (tape_content_hash(conn, serial), serial))
         if 5 <= ver < 6:
-            # v1 -> v2 hashes. Primaries from their files; a mirror has no files rows and was v1-equal to its
-            # primary, so it is v2-equal too: it takes the primary's new hash. Links stay exactly as they
-            # are: tapes that only now hash alike are linked by their next scan, never here.
+            # Rehash primaries. A mirror takes its primary's hash. No relinking here.
             for (serial,) in conn.execute("SELECT tape_serial FROM tapes WHERE mirror_of IS NULL").fetchall():
                 conn.execute("UPDATE tapes SET content_hash = ? WHERE tape_serial = ?",
                              (tape_content_hash(conn, serial), serial))
             conn.execute("UPDATE tapes SET content_hash = (SELECT p.content_hash FROM tapes p "
                          "WHERE p.tape_serial = tapes.mirror_of) WHERE mirror_of IS NOT NULL")
-        if 1 <= ver < 7:        # a fresh catalog (ver 0) already got the v7 tables from SCHEMA
+        if 1 <= ver < 7:  # ver 0 already got v7 tables from SCHEMA
             _run_script(conn, SCHEMA_V7)
         _run_script(conn, TAPES_VIEW)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -357,14 +337,13 @@ def _migrate(conn):
         conn.execute("ROLLBACK")
         raise
     if 1 <= start_ver < 7:
-        # The FTS rebuild wrote hundreds of MB to the -wal, and a WAL file never shrinks on its own.
+        # FTS rebuild bloats the -wal, which never shrinks without a checkpoint.
         with contextlib.suppress(sqlite3.Error):
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
 
 def _ensure_meta(conn):
-    """Stamp the application_id and give the catalog its own id, once. The id scopes things the UI keeps
-    per catalog (the restore queue holds file ids, which mean different files in another catalog)."""
+    # catalog id scopes per-catalog UI state (restore queue holds file ids)
     if catalog_uuid(conn) and conn.execute("PRAGMA application_id").fetchone()[0] == APPLICATION_ID:
         return
     conn.execute("BEGIN IMMEDIATE")
@@ -381,17 +360,12 @@ def _ensure_meta(conn):
 def catalog_uuid(conn):
     try:
         r = conn.execute("SELECT value FROM catalog_meta WHERE key = 'catalog_uuid'").fetchone()
-    except sqlite3.OperationalError:          # no catalog_meta: a catalog opened read-only before it got one
+    except sqlite3.OperationalError:  # read-only catalog without catalog_meta
         return None
     return r[0] if r else None
 
 
-# --------------------------------------------------------------------------- #
-# Export: a consistent single-file copy (optionally with the tape indexes) for someone else
-# --------------------------------------------------------------------------- #
 def tape_index_files(conn):
-    """Catalog-relative paths of every index file the tapes rows need to browse and restore:
-    saved index (LTFS XML / BRU NDJSON), scan metadata, and the block 0 the metadata points at."""
     out = set()
     for xml_rel, meta_rel in conn.execute("SELECT raw_xml_path, raw_meta_path FROM tapes"):
         for rel in (xml_rel, meta_rel):
@@ -410,11 +384,6 @@ def _inside_catalog(rel):
 
 
 def export_catalog(conn, dest_path, include_indexes=False, on_progress=None):
-    """Write a copy of the open catalog for someone else, with its own catalog id.
-    include_indexes=False: dest_path is one .db file (browse and search only).
-    include_indexes=True: dest_path is a new folder holding catalog.db and indexes/ (browse, search, restore).
-    The copy is built beside its destination as *.partial and renamed into place at the end.
-    Returns {"dest", "size_bytes", "catalog_id", "index_files"}."""
     dest = Path(dest_path).expanduser().absolute()
     live = common.DB_PATH.resolve()
     progress = on_progress or (lambda d: None)
@@ -446,7 +415,7 @@ def export_catalog(conn, dest_path, include_indexes=False, on_progress=None):
         new_id = uuid.uuid4().hex
         c = sqlite3.connect(str(db_file), isolation_level=None)
         try:
-            c.execute("PRAGMA journal_mode = DELETE")     # one plain file, fine on read-only media
+            c.execute("PRAGMA journal_mode = DELETE")  # single file, works on read-only media
             c.execute(f"PRAGMA application_id = {APPLICATION_ID}")
             c.execute(META_SCHEMA)
             c.execute("INSERT OR REPLACE INTO catalog_meta (key, value) VALUES ('catalog_uuid', ?)", (new_id,))
@@ -466,7 +435,7 @@ def export_catalog(conn, dest_path, include_indexes=False, on_progress=None):
                 progress({"phase": "indexes", "files_done": copied, "files": len(rels),
                           "bytes_done": done, "bytes": total})
             if dest.exists():
-                dest.rmdir()                               # the empty folder a save panel may have made
+                dest.rmdir()
         os.replace(work, dest)
     except BaseException:
         if work.is_dir():
@@ -479,14 +448,12 @@ def export_catalog(conn, dest_path, include_indexes=False, on_progress=None):
 
 
 def rebuild_dir_stats(conn, serial):
-    """Recompute recursive folder totals for one tape from its files rows.
-    Caller owns the transaction. Never touches files.size_bytes."""
+    # Caller owns the transaction.
     stats = {"/": [0, 0, 0]}      # path -> [total_bytes, file_count, dir_count]
     rows = conn.execute("SELECT path, parent_dir, is_dir, size_bytes FROM files WHERE tape_serial = ?", (serial,))
     for path, parent, is_dir, size in rows:
         if is_dir:
             stats.setdefault(path, [0, 0, 0])
-        # walk parent_dir and all its ancestors up to '/'
         d = parent or "/"
         while True:
             st = stats.setdefault(d, [0, 0, 0])
@@ -505,12 +472,10 @@ def rebuild_dir_stats(conn, serial):
 
 
 class TapeConflict(ValueError):
-    """A rename would give two tapes the same barcode."""
+    pass
 
 
 def update_tape_meta(conn, serial, **fields):
-    """Explicit edit of box/notes/barcode/label. An empty value means 'clear it' (-> NULL).
-    barcode/label set the user's name; empty, or equal to what the tape says, resets to the tape's own."""
     cols = [c for c in ("box", "notes", "barcode", "label") if c in fields]
     if not cols:
         return False
@@ -544,8 +509,6 @@ def update_tape_meta(conn, serial, **fields):
 
 
 def set_tape_order(conn, order):
-    """Manual shelf order. `order` lists serials first-to-last; tapes it leaves out keep their
-    relative order after the listed ones. Raises ValueError on unknown or repeated serials."""
     if not isinstance(order, list) or not order or not all(isinstance(s, str) for s in order):
         raise ValueError("order must be a non-empty list of tape serials")
     if len(set(order)) != len(order):
@@ -577,13 +540,13 @@ KEEP_IF_NULL = {"box", "notes", "raw_xml_path", "label", "volume_uuid", "creator
 
 
 def upsert_tape(conn, serial, fields):
-    """INSERT .. ON CONFLICT DO UPDATE (never INSERT OR REPLACE: that would cascade-delete files)."""
+    # INSERT OR REPLACE would cascade-delete files
     fields = dict(fields)
     for c in ("box", "notes"):
         if c in fields:
             fields[c] = clean_text(fields[c])
     cols = [c for c in TAPE_COLS if c in fields]
-    if not cols:        # nothing to write: just make sure the row exists
+    if not cols:
         conn.execute("INSERT INTO tapes (tape_serial, sort_order) VALUES "
                      "(?, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM tapes)) "
                      "ON CONFLICT(tape_serial) DO NOTHING", (serial,))
@@ -591,8 +554,7 @@ def upsert_tape(conn, serial, fields):
     sets = ", ".join(
         f"{c} = COALESCE(excluded.{c}, tapes.{c})" if c in KEEP_IF_NULL else f"{c} = excluded.{c}"
         for c in cols)
-    # sort_order is set on INSERT only; the UPDATE branch (a re-scan) never names sort_order,
-    # user_barcode or user_label, so the user's names and shelf position survive every scan.
+    # UPDATE branch never names sort_order or user_*, so a re-scan keeps them.
     conn.execute(
         f"INSERT INTO tapes (tape_serial, {', '.join(cols)}, sort_order) VALUES (?{', ?' * len(cols)}, "
         f"(SELECT COALESCE(MAX(sort_order), 0) + 1 FROM tapes)) "
@@ -601,8 +563,6 @@ def upsert_tape(conn, serial, fields):
 
 
 class _Tx:
-    """BEGIN IMMEDIATE at top level, a SAVEPOINT when the caller already holds a transaction,
-    so ingest_rows can run on its own or nested inside delete_tape / another ingest."""
     _n = 0
 
     def __init__(self, conn):
@@ -627,15 +587,12 @@ class _Tx:
 
 
 def ingest_rows(conn, serial, tape_fields, rows, before_commit=None):
-    """Replace this tape's files (and files_fts, dir_stats) with `rows`, in one transaction; before_commit(conn)
-    runs last, inside it. If the files hash the same as another primary P, the rows are rolled back and the
-    tape becomes P's mirror instead: the counts then describe P and carry mirror_of = {serial, barcode, label}."""
     with _Tx(conn):
         upsert_tape(conn, serial, tape_fields)
         my_mirrors = conn.execute("SELECT tape_serial, content_hash FROM tapes WHERE mirror_of = ? "
                                   "ORDER BY sort_order, tape_serial", (serial,)).fetchall()
-        conn.execute(FTS_DELETE_TAPE, (serial,))            # while files still holds the indexed paths
-        conn.execute("DELETE FROM files WHERE tape_serial = ?", (serial,))   # cascades to file_xattrs
+        conn.execute(FTS_DELETE_TAPE, (serial,))  # FTS delete needs the paths still in files
+        conn.execute("DELETE FROM files WHERE tape_serial = ?", (serial,))
         conn.execute("DELETE FROM dir_stats WHERE tape_serial = ?", (serial,))
         conn.execute("SAVEPOINT ingest_files")
         seen = set()
@@ -648,7 +605,7 @@ def ingest_rows(conn, serial, tape_fields, rows, before_commit=None):
             for r in rows:
                 uid = r["fileuid"]
                 if uid is not None and uid in seen:
-                    uid = None      # malformed index: keep the row, drop the duplicate uid
+                    uid = None
                 elif uid is not None:
                     seen.add(uid)
                 cur.execute(ins, (serial, uid, r["path"], r["name"], r["parent_dir"], r["size_bytes"],
@@ -674,7 +631,7 @@ def ingest_rows(conn, serial, tape_fields, rows, before_commit=None):
                                "mirror_of IS NULL AND content_hash = ? ORDER BY sort_order, tape_serial LIMIT 1",
                                (serial, h)).fetchone()
         if p:
-            conn.execute("ROLLBACK TO ingest_files")      # undo this tape's rows: P already holds them
+            conn.execute("ROLLBACK TO ingest_files")
             conn.execute("RELEASE ingest_files")
             conn.execute("UPDATE tapes SET mirror_of = ?, content_hash = ?, needs_deep_scan = 0 WHERE tape_serial = ?",
                          (p["tape_serial"], h, serial))
@@ -690,7 +647,7 @@ def ingest_rows(conn, serial, tape_fields, rows, before_commit=None):
             rebuild_dir_stats(conn, serial)
             conn.execute("UPDATE tapes SET mirror_of = NULL, content_hash = ? WHERE tape_serial = ?", (h, serial))
             target = serial
-        # This tape's own mirrors: still identical -> follow it (no chains); changed -> back to their own index.
+        # Identical own mirrors follow this tape (no chains). Changed ones re-ingest.
         for m in my_mirrors:
             if m["content_hash"] == h and h is not None:
                 conn.execute("UPDATE tapes SET mirror_of = ? WHERE tape_serial = ?", (target, m["tape_serial"]))
@@ -702,10 +659,7 @@ def ingest_rows(conn, serial, tape_fields, rows, before_commit=None):
 
 
 def reingest_saved(conn, serial):
-    """Re-ingest a tape from its saved index (LTFS XML or BRU NDJSON), as a primary unless it matches
-    another tape. Used when a mirror's primary changes or is removed. Without a saved index the tape
-    is unlinked and flagged for a fresh scan. Returns ingest counts, or None if it had no index."""
-    from .bru import ingest_bru            # late: ltfs and bru import this module
+    from .bru import ingest_bru  # late import, ltfs and bru import this module
     from .ltfs import ingest_index
     t = conn.execute("SELECT format, raw_xml_path FROM tapes WHERE tape_serial = ?", (serial,)).fetchone()
     path = saved_index(t)
@@ -721,7 +675,6 @@ def reingest_saved(conn, serial):
 
 
 def saved_index(t):
-    """Absolute path of a tape row's saved index (LTFS XML / BRU NDJSON) if it exists, else None."""
     if not t or t["format"] not in ("ltfs", "bru") or not t["raw_xml_path"]:
         return None
     p = common.resolve_in_catalog(t["raw_xml_path"])
@@ -729,16 +682,11 @@ def saved_index(t):
 
 
 def tape_mirrors(conn, serial):
-    """Serials of the mirrors of a primary, oldest first."""
     return [r[0] for r in conn.execute("SELECT tape_serial FROM tapes WHERE mirror_of = ? "
                                        "ORDER BY sort_order, scanned_at, tape_serial", (serial,))]
 
 
 def delete_tape(conn, serial, archive_indexes=True):
-    """Remove a tape from the catalog. The tape's saved index files move to indexes/.removed/<stamp>/
-    (never deleted). A primary with mirrors first hands its files to its oldest mirror, re-ingested
-    from that mirror's own saved index; the other mirrors follow it. Returns {"removed", "promoted",
-    "archived"}, or None if there is no such tape. Raises ScanError if the mirror's index is missing."""
     t = conn.execute("SELECT tape_serial FROM tapes WHERE tape_serial = ?", (serial,)).fetchone()
     if not t:
         return None
@@ -753,22 +701,20 @@ def delete_tape(conn, serial, archive_indexes=True):
                             f"to take over the file list; scan that tape first")
     with _Tx(conn):
         if promoted:
-            # Hide this tape from the match so the mirror becomes a primary in its own right.
+            # Hide this tape from the match so the mirror becomes a primary.
             conn.execute("UPDATE tapes SET content_hash = NULL WHERE tape_serial = ?", (serial,))
             conn.execute("UPDATE tapes SET mirror_of = NULL WHERE tape_serial = ?", (promoted,))
             reingest_saved(conn, promoted)
             new_primary = conn.execute("SELECT COALESCE(mirror_of, tape_serial) FROM tapes WHERE tape_serial = ?",
                                        (promoted,)).fetchone()[0]
             conn.execute("UPDATE tapes SET mirror_of = ? WHERE mirror_of = ?", (new_primary, serial))
-        conn.execute(FTS_DELETE_TAPE, (serial,))            # before the cascade empties files
-        conn.execute("DELETE FROM tapes WHERE tape_serial = ?", (serial,))   # files, xattrs, dir_stats cascade
+        conn.execute(FTS_DELETE_TAPE, (serial,))  # before the cascade empties files
+        conn.execute("DELETE FROM tapes WHERE tape_serial = ?", (serial,))
     archived = archive_tape_files(conn, serial) if archive_indexes else []
     return {"removed": serial, "promoted": promoted, "archived": archived}
 
 
 def archive_tape_files(conn, serial):
-    """Move indexes/<serial>_* (saved index, metadata, block 0) to indexes/.removed/<stamp>/,
-    leaving any file another tape row still points at."""
     keep = set()
     for a, b in conn.execute("SELECT raw_xml_path, raw_meta_path FROM tapes"):
         keep.update(str(common.resolve_in_catalog(x)) for x in (a, b) if x)
@@ -787,8 +733,6 @@ def archive_tape_files(conn, serial):
 
 
 def bru_continuation_fields(conn, h, serial):
-    """Label/creator for a continuation volume, borrowed from the first tape of the same archive
-    (same BRU write time) when it is in the catalog."""
     vol = h.get("volume") or 2
     for label, creator in conn.execute(
             "SELECT label, creator FROM tapes WHERE format = 'bru' AND format_time = ? AND tape_serial != ? "
@@ -800,8 +744,7 @@ def bru_continuation_fields(conn, h, serial):
 
 
 def _block0_file(meta_file):
-    """The saved block 0 a scan's metadata points at. Look beside the metadata first: block0_path may be
-    an absolute path into the code folder, which a moved or copied catalog must not follow."""
+    # Check beside the metadata first. block0_path may point into the code folder.
     try:
         b0 = json.loads(Path(meta_file).read_text()).get("block0_path")
     except (OSError, ValueError):
@@ -824,9 +767,6 @@ def _read_meta_block0(meta_rel):
 
 
 def backfill_bru(conn, log=None):
-    """Re-parse saved block 0s: fill label/format_time/creator for BRU tapes scanned before the header
-    parser existed, recognize continuation volumes once filed as 'unknown', and re-resolve continuation
-    tapes still carrying a placeholder label (their first tape may have been cataloged since)."""
     rows = conn.execute("SELECT tape_serial, format, label, raw_meta_path FROM tapes "
                         "WHERE format IN ('bru', 'unknown') AND raw_meta_path IS NOT NULL").fetchall()
     found = []
@@ -842,7 +782,7 @@ def backfill_bru(conn, log=None):
         h = parse_bru_any(data)
         if h:
             found.append((serial, fmt, label, h))
-    # First tapes before continuations, so a continuation can borrow a label filled in this same run.
+    # First tapes before continuations, so a continuation can borrow a label set in this run.
     found.sort(key=lambda r: bool(r[3].get("continuation")))
     done = 0
     for serial, fmt, label, h in found:
@@ -857,7 +797,7 @@ def backfill_bru(conn, log=None):
             conn.execute("UPDATE tapes SET format = 'bru', label = COALESCE(?, label), "
                          "format_time = COALESCE(?, format_time), creator = COALESCE(?, creator) "
                          "WHERE tape_serial = ?", (new_label, f["format_time"], f["creator"], serial))
-        if fmt != "bru":            # its files were never listed: a deep scan is still due
+        if fmt != "bru":  # files never listed, so a deep scan is still due
             conn.execute("UPDATE tapes SET needs_deep_scan = 1 WHERE tape_serial = ?", (serial,))
         conn.execute("COMMIT")
         done += 1
@@ -868,15 +808,12 @@ def backfill_bru(conn, log=None):
 
 
 def fts_query(q):
-    """Every term, as a quoted phrase, in the path column only. A v6 index also has a name column;
-    the column filter keeps it out of the search (each name is already the tail of its path)."""
+    # path column only. A v6 FTS index also has a name column.
     terms = q.split()
     return "path : (" + " AND ".join('"' + t.replace('"', '""') + '"' for t in terms) + ")"
 
 
 def tape_filter_sql(tape):
-    """Restrict to one tape by barcode, label or serial. Naming a mirror means its primary,
-    which holds the files."""
     if not tape:
         return "", []
     return (" AND t.tape_serial IN (SELECT COALESCE(m.mirror_of, m.tape_serial) FROM tapes_v m WHERE "
@@ -885,8 +822,6 @@ def tape_filter_sql(tape):
 
 
 def search_files(conn, q, tape=None, fmt=None, limit=100):
-    """Substring search over paths. Returns (rows, {tape_serial: total_matches}).
-    Trigram FTS when every term has >= 3 chars, else a LIKE scan."""
     q = unicodedata.normalize("NFC", q or "").strip()
     if not q:
         return [], {}
@@ -898,15 +833,15 @@ def search_files(conn, q, tape=None, fmt=None, limit=100):
     if all(len(t) >= 3 for t in q.split()):
         src = "files_fts JOIN files f ON f.id = files_fts.rowid JOIN tapes_v t ON t.tape_serial = f.tape_serial"
         where, wparams = "files_fts MATCH ?", [fts_query(q)]
-    else:   # trigram needs >= 3 chars per term; fall back to LIKE
+    else:  # trigram needs >= 3 chars per term
         like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         src = "files f JOIN tapes_v t ON t.tape_serial = f.tape_serial"
         where, wparams = "f.path LIKE ? ESCAPE '\\'", [like]
     rows = conn.execute(f"SELECT {cols} FROM {src} WHERE {where}{tsql} ORDER BY t.barcode, f.path LIMIT ?",
                         wparams + tparams + [limit]).fetchall()
-    if len(rows) < limit:              # every match is in rows: count them here, no second pass
+    if len(rows) < limit:
         return rows, dict(collections.Counter(r["tape_serial"] for r in rows))
-    if not tsql:                       # no tape or format filter: tapes_v adds nothing to a count
+    if not tsql:
         src = src.replace(" JOIN tapes_v t ON t.tape_serial = f.tape_serial", "")
         counts = dict(conn.execute(f"SELECT f.tape_serial, COUNT(*) FROM {src} WHERE {where} "
                                    f"GROUP BY f.tape_serial", wparams).fetchall())

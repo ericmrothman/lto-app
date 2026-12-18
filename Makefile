@@ -1,11 +1,5 @@
-# make                bin/lto_read (universal: Apple silicon and Intel, macOS 12 or later)
-# make check-readonly prove bin/lto_read cannot send a command that writes to the drive (every build runs it)
-# make stage-app      the whole signed app at build/LTO App.app; safe while the app runs a tape job
-# make app            LTO App.app in this folder, signed (ad hoc unless CODESIGN_IDENTITY is set).
-#                     Refuses while a running LTO App server on $(LTO_PORT) is busy with a tape:
-#                     replacing the bundle deletes the bin/lto_read a deep scan re-runs for every step.
-# make install        make app, then copy LTO App.app into $(APPDIR): /Applications when you can write
-#                     there, else ~/Applications. Never uses sudo. Same busy-tape guard as make app.
+# Targets: all (bin/lto_read), check-readonly, stage-app (build/), app, install, clean.
+# app/install/clean refuse while the server on $(LTO_PORT) reports a tape job.
 
 CC        = clang
 MINOS     = 12.0
@@ -28,15 +22,8 @@ bin/lto_read: src/lto_read.c $(HEADERS)
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -o $@ src/lto_read.c $(LDFLAGS)
 
-# The reader may only ever send these opcodes: TEST UNIT READY, REWIND, READ(6), SPACE(6), INQUIRY,
-# MODE SENSE(6), LOAD/UNLOAD (unload only), READ POSITION, LOG SENSE, MODE SENSE(10), READ ATTRIBUTE,
-# LOCATE(16). Checked five ways:
-#   1. lto_read.c never builds a CDB with a write opcode;
-#   2. no build switch can turn the allowlist off;
-#   3. the one IOKit call that runs a command (ExecuteTaskSync) appears once, in scsi_once, and scsi_once
-#      is called only from scsi_exec, after the allowlist check;
-#   4. the allowlist is exactly that set;
-#   5. all 256 opcodes go through the compiled-in check (LOAD refused, UNLOAD allowed).
+# Fails unless lto_read can send only the 12 allowlisted read-only opcodes and scsi_once is
+# reachable only through scsi_exec. Also tests all 256 opcodes against cdb_allowed.
 check-readonly: bin/lto_read
 	@! grep -n -E '(\{ *|cdb\[0\] *= *)0x(0[Aa]|10|04|19|15|55|8[Dd]|4[Cc]|8[Aa]|80|93)\b' src/lto_read.c \
 		|| { echo "check-readonly: src/lto_read.c builds a CDB with a write opcode" >&2; exit 1; }
@@ -78,10 +65,7 @@ $(BUILD)/AppIcon.icns: macos/make_icon.swift
 	$(BUILD)/make_icon $(BUILD)/AppIcon.iconset
 	iconutil -c icns -o $@ $(BUILD)/AppIcon.iconset
 
-# The complete app, built and signed under build/. Never touches ./LTO App.app, so it is safe while
-# that app is running a scan. check-readonly runs first, so every build shows its result. The server
-# runs with python3 -B, and the bundle is checked for __pycache__ before signing: a .pyc written into a
-# signed bundle breaks its signature. lto_read is signed on its own first, then the bundle.
+# python3 -B and the __pycache__ check: a .pyc written into a signed bundle breaks its signature.
 stage-app: check-readonly bin/lto_read $(BUILD)/LTOApp $(BUILD)/AppIcon.icns
 	rm -rf "$(STAGE)"
 	mkdir -p "$(STAGE)/Contents/MacOS" "$(SSERVER)/bin" "$(SSERVER)/lto" "$(SSERVER)/web"
@@ -100,8 +84,7 @@ stage-app: check-readonly bin/lto_read $(BUILD)/LTOApp $(BUILD)/AppIcon.icns
 	codesign --verify --deep --strict "$(STAGE)"
 	@echo "Staged $(STAGE) (build $$(cat "$(STAGE)/Contents/Resources/build-id"))"
 
-# Refuse while the LTO App server on $(LTO_PORT) reports a tape job. No server answering is fine;
-# a server that answers with anything but activity "idle" (or answers garbage) is not.
+# No server answering passes. Any answer other than activity "idle" fails.
 guard-idle:
 	@out=$$(curl -s -m 3 "http://127.0.0.1:$(LTO_PORT)/api/status" 2>/dev/null); rc=$$?; \
 	if [ $$rc -eq 0 ] && [ -n "$$out" ]; then \
@@ -126,8 +109,6 @@ app: guard-idle stage-app
 		print("Settings: none yet; the app starts on its welcome page")' "$(CURDIR)/catalog.db"
 	@echo "Built $(APP)"
 
-# The catalog lives outside the bundle (settings in ~/Library/Application Support/LTO Catalog, the
-# catalog wherever you keep it), so replacing the installed app never touches it.
 install: guard-idle app
 	@mkdir -p "$(APPDIR)"
 	@$(MAKE) --no-print-directory guard-idle

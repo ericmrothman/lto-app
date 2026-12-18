@@ -1,7 +1,5 @@
 #!/bin/bash
-# Build LTO App on this Mac and install it in /Applications (or ~/Applications if you cannot write
-# there). Needs only Apple's Command Line Tools. Never uses sudo, never touches a tape or a catalog.
-# Set APPDIR to install somewhere else: APPDIR=~/Apps ./install.sh
+# Builds and installs LTO App.app into $APPDIR (default /Applications or ~/Applications). No sudo.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -10,7 +8,7 @@ if [ "$(uname -s)" != "Darwin" ]; then
   exit 1
 fi
 
-# clang, swiftc, make and python3 come with the Command Line Tools. An old install can lack swiftc.
+# xcode-select -p can name a deleted folder. Old CLT installs lack swiftc.
 if ! dev=$(xcode-select -p 2>/dev/null) || [ ! -d "$dev" ] || ! xcrun --find swiftc >/dev/null 2>&1; then
   echo "LTO App is built with Apple's Command Line Tools (clang, swiftc, make, python3)."
   echo "Opening Apple's installer. When it has finished, run ./install.sh again."

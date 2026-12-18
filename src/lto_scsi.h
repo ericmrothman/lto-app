@@ -1,14 +1,6 @@
 /*
- * lto_scsi.h — the SCSI layer of lto_read.c. Static functions, included once. Holds the device
- * open/release (SCSITaskLib user client), scsi_once / scsi_exec, sense parsing, the JSON writer,
- * big-endian helpers, READ POSITION, the TEST UNIT READY wait, MAM / MODE SENSE / LOG SENSE 0x31
- * helpers, the sleep assertion, MD5 and XXH64 (seed 0).
- *
- * Read-only by construction: scsi_exec() is the only caller of scsi_once(), the only place a CDB reaches
- * the drive, and it refuses (and aborts the process on) any CDB outside the opcode allowlist, including
- * LOAD (only UNLOAD is allowed). `make check-readonly` tests that mechanically on every build.
- *
- * LTO_SIM_TAPE=<dir> swaps the drive for the CDB-level simulator in lto_sim.h; IOKit is never touched.
+ * SCSI layer for lto_read.c, included once. scsi_exec() is the only caller of scsi_once() and
+ * aborts on any CDB outside READER_OPCODES. LTO_SIM_TAPE=<dir> swaps in lto_sim.h.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -38,9 +30,7 @@
 #define READ6_MAX    0xFFFFFFu
 #define MAM_ALLOC    65536u
 
-/* ------------------------------------------------------------------ */
-/* Device state — released on every exit path (normal, error, signal). */
-/* ------------------------------------------------------------------ */
+/* Released on every exit path, including signals. */
 static io_service_t                   g_service = IO_OBJECT_NULL;
 static IOCFPlugInInterface          **g_plugin  = NULL;
 static SCSITaskDeviceInterface      **g_dev     = NULL;
@@ -49,7 +39,7 @@ static volatile sig_atomic_t g_exclusive = 0, g_dispatcher = 0;
 static volatile sig_atomic_t g_sigcount = 0, g_in_cmd = 0;
 static volatile int g_out_fd = -1;
 static const char *g_cmd = "?";
-static int g_sim = 0;                    /* LTO_SIM_TAPE: the simulator stands in for the drive */
+static int g_sim = 0;
 
 static uint8_t *g_buf = NULL;
 static size_t   g_buflen = 0;
@@ -77,11 +67,7 @@ static void release_device(void)
 
 static void put_fd(int fd, const char *s) { ssize_t r = write(fd, s, strlen(s)); (void)r; }
 
-/*
- * First signal while a SCSI command is in flight: let it finish (a drive mid-
- * rewind keeps rewinding regardless), then the subcommand stops and reports.
- * Second signal: release the drive immediately and exit.
- */
+/* First signal mid-command: finish the command, then stop. Second signal: release the drive and exit. */
 static void on_signal(int sig)
 {
     g_sigcount++;
@@ -105,12 +91,9 @@ static void on_signal(int sig)
     /* Not in a command: main code polls g_sigcount between commands. */
 }
 
-/* ------------------------------------------------------------------ */
-/* Minimal JSON writer                                                 */
-/* ------------------------------------------------------------------ */
 static int jd = 0;
 static unsigned char jf[64];
-static FILE *g_jout = NULL;              /* NULL -> stdout; bru-scan points it at the NDJSON file */
+static FILE *g_jout = NULL;              /* NULL: stdout */
 #define JOUT (g_jout ? g_jout : stdout)
 
 static size_t utf8_seq(const uint8_t *s, size_t n)
@@ -176,9 +159,6 @@ static void jhex(const char *k, const uint8_t *b, size_t n)
 }
 static void jend(void) { fputc('\n', JOUT); fflush(JOUT); }
 
-/* ------------------------------------------------------------------ */
-/* Helpers                                                             */
-/* ------------------------------------------------------------------ */
 static uint16_t be16(const uint8_t *p) { return (uint16_t)((p[0] << 8) | p[1]); }
 static uint32_t be32(const uint8_t *p)
 { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
@@ -196,7 +176,6 @@ static double now_s(void)
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
-/* Sleep in small slices so signals are noticed promptly. Returns 1 if interrupted. */
 static int nap_ms(int ms)
 {
     for (int t = 0; t < ms; t += 50) {
@@ -206,21 +185,17 @@ static int nap_ms(int ms)
     return g_sigcount ? 1 : 0;
 }
 
-/* Trim trailing spaces / NULs (ASCII attribute and INQUIRY fields). */
 static size_t trimlen(const uint8_t *s, size_t n)
 {
     while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == 0)) n--;
     return n;
 }
 
-/* ------------------------------------------------------------------ */
-/* SCSI execution with sense decoding                                  */
-/* ------------------------------------------------------------------ */
 typedef struct {
     const char *op;
     uint8_t cdb[16]; int cdb_len;
     IOReturn kr;
-    int executed;                  /* the task ran (IOKit returned kIOReturnSuccess) */
+    int executed;                  /* IOKit returned kIOReturnSuccess */
     SCSITaskStatus status;
     SCSIServiceResponse response;
     uint64_t realized;
@@ -346,8 +321,7 @@ static int sense_is(const scsi_result *r, int key, int asc, int ascq)
 
 #include "lto_sim.h"
 
-/* The reader's whole vocabulary. Everything else (WRITE, WRITE FILEMARKS, FORMAT, ERASE, MODE SELECT,
- * WRITE ATTRIBUTE, LOG SELECT, LOAD, ...) never reaches the drive from bin/lto_read. */
+/* make check-readonly pins this exact line. */
 static const uint8_t READER_OPCODES[] = { 0x00, 0x01, 0x08, 0x11, 0x12, 0x1A, 0x1B, 0x34, 0x4D, 0x5A, 0x8C, 0x92 };
 
 static int cdb_allowed(const uint8_t *cdb, int len)
@@ -424,7 +398,7 @@ static void scsi_exec(scsi_result *r, const char *op, const uint8_t *cdb, int cd
         abort();
     }
     scsi_once(r, buf, len, dir, timeout_ms);
-    if (sense_is(r, 0x6, -1, -1)) {             /* UNIT ATTENTION: command not executed; retry once */
+    if (sense_is(r, 0x6, -1, -1)) {             /* UNIT ATTENTION: not executed, retry once */
         int k = r->key, a = r->asc, q = r->ascq;
         scsi_once(r, buf, len, dir, timeout_ms);
         r->ua_retried = 1; r->ua_key = k; r->ua_asc = a; r->ua_ascq = q;
@@ -473,9 +447,6 @@ static void emit_scsi_fields(const scsi_result *r)
 
 static void emit_scsi(const char *key, const scsi_result *r) { JO(key); emit_scsi_fields(r); JC(); }
 
-/* ------------------------------------------------------------------ */
-/* Device discovery / open                                             */
-/* ------------------------------------------------------------------ */
 static void reg_string(io_service_t s, const char *key, char *out, size_t outlen)
 {
     out[0] = 0;
@@ -592,9 +563,6 @@ static void emit_header(int ok)
     JC();
 }
 
-/* ------------------------------------------------------------------ */
-/* Common operations                                                   */
-/* ------------------------------------------------------------------ */
 typedef struct {
     scsi_result r;
     int valid, bop, eop, mpu, lonu;
@@ -605,7 +573,7 @@ typedef struct {
 static void read_position(position_t *p)
 {
     memset(p, 0, sizeof *p);
-    uint8_t cdb[10] = { 0x34, 0x06 };           /* long form; allocation length must be 0 */
+    uint8_t cdb[10] = { 0x34, 0x06 };           /* long form, allocation length must be 0 */
     memset(g_buf, 0, 32);
     scsi_exec(&p->r, "READ POSITION", cdb, 10, g_buf, 32, kSCSIDataTransfer_FromTargetToInitiator, T_SHORT_MS);
     if (is_good(&p->r)) {
@@ -700,9 +668,6 @@ static void emit_turwait(const char *key, const turwait_t *w)
     JC();
 }
 
-/* ------------------------------------------------------------------ */
-/* MODE SENSE(10), LOG SENSE 0x31                                     */
-/* ------------------------------------------------------------------ */
 typedef struct {
     scsi_result r;
     int valid;
@@ -757,7 +722,6 @@ typedef struct {
     uint32_t block_length;
 } modeinfo_t;
 
-/* The mode parameter header and block descriptor: write protect, buffered mode, density, block length. */
 static void mode_info(modeinfo_t *m)
 {
     memset(m, 0, sizeof *m);
@@ -781,9 +745,6 @@ static void emit_modeinfo(const char *key, const modeinfo_t *m)
     JC();
 }
 
-/* ------------------------------------------------------------------ */
-/* Sleep assertion                                                     */
-/* ------------------------------------------------------------------ */
 static IOPMAssertionID g_pm_assert = kIOPMNullAssertionID;
 
 static void hold_sleep_assertion(CFStringRef why)
@@ -798,11 +759,8 @@ static void release_sleep_assertion(void)
     if (g_pm_assert != kIOPMNullAssertionID) { IOPMAssertionRelease(g_pm_assert); g_pm_assert = kIOPMNullAssertionID; }
 }
 
-/* ------------------------------------------------------------------ */
-/* MD5 (CommonCrypto) and XXH64 (seed 0)                               */
-/* ------------------------------------------------------------------ */
 #pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"   /* CC_MD5: fine for integrity checks */
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"   /* CC_MD5: integrity check only */
 typedef CC_MD5_CTX md5_ctx;
 static void md5_init(md5_ctx *c) { CC_MD5_Init(c); }
 static void md5_update(md5_ctx *c, const void *p, size_t n)
@@ -879,7 +837,6 @@ static void xxh64_final(const xxh64_ctx *s, char hex[17])
     snprintf(hex, 17, "%016" PRIx64, h);
 }
 
-/* Both digests over the same bytes. */
 typedef struct { md5_ctx m; xxh64_ctx x; } hash2_t;
 static void hash2_init(hash2_t *h) { md5_init(&h->m); xxh64_init(&h->x); }
 static void hash2_update(hash2_t *h, const void *p, size_t n) { md5_update(&h->m, p, n); xxh64_update(&h->x, p, n); }

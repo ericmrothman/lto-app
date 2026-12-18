@@ -1,18 +1,5 @@
 #!/usr/bin/env python3
-"""LTO tape catalog: fast LTFS index ingest into SQLite + trigram search.
-
-Read-only toward tapes: every drive command goes through bin/lto_read (one SCSI operation per
-process), which can send only read commands. "Write" below means writing to the catalog.
-Commands: scan, watch, deepscan, restore, search, tapes, show, remove, backfill.
-Python 3.9 compatible (macOS /usr/bin/python3).
-
-The library lives in lto/; this file is the CLI and re-exports every lto name, so
-`import lto_catalog as cat` reaches all of it. Assigning a path here (cat.DB_PATH = ...)
-repoints the whole package, which is how tests aim it at a scratch catalog.
-
-Which catalog: --db, then $LTO_CATALOG_DB, then the app's current catalog (settings.json),
-then catalog.db beside this file. Commands that write print "Catalog: <path>" first.
-"""
+"""LTO tape catalog CLI over the lto package. Re-exports every lto name as cat.X."""
 import os
 import argparse
 import datetime as dt
@@ -33,7 +20,7 @@ from lto.drive import DriveBusy, DriveError, drive_lock, lto, sense_str
 from lto.restore import norm_tape_path, restore
 from lto.scan import scan, wait_for_removal
 
-# Full re-export, private helpers included: lto_web and the tests reach everything as cat.X.
+# Private helpers included because lto_web and tests reach them as cat.X
 for _m in (common, alerts, bruhdr, drive, db, queries, ltfs, bru, _restore_mod, _scan_mod):
     globals().update({k: v for k, v in vars(_m).items()
                       if not k.startswith("__") and not isinstance(v, types.ModuleType)})
@@ -43,7 +30,6 @@ _PATHS = ("HERE", "LTO_READ", "DB_PATH", "INDEX_DIR", "DRIVE_LOCK_PATH")
 
 
 class _CatalogModule(types.ModuleType):
-    """cat.DB_PATH = x moves the index folder with it (common.set_catalog); the other paths pass through."""
     def __setattr__(self, name, value):
         if name == "DB_PATH":
             common.set_catalog(value)
@@ -56,9 +42,6 @@ class _CatalogModule(types.ModuleType):
 sys.modules[__name__].__class__ = _CatalogModule
 
 
-# --------------------------------------------------------------------------- #
-# Presentation
-# --------------------------------------------------------------------------- #
 def print_table(rows, headers):
     widths = [max(len(str(h)), *(len(str(r[i])) for r in rows)) if rows else len(h) for i, h in enumerate(headers)]
     print("  ".join(str(h).ljust(w) for h, w in zip(headers, widths)))
@@ -82,7 +65,6 @@ def tape_name(row, serial=None):
 
 
 def mirror_info(conn, serial):
-    """(primary serial, primary name) if this tape is a mirror, else (None, None)."""
     r = conn.execute("SELECT p.tape_serial, p.barcode, p.label FROM tapes t JOIN tapes_v p "
                      "ON p.tape_serial = t.mirror_of WHERE t.tape_serial = ?", (serial,)).fetchone()
     return (r["tape_serial"], tape_name(r)) if r else (None, None)
@@ -111,9 +93,6 @@ def print_scan_summary(conn, s):
         print(f"  Warnings: {len(s['warnings'])} (see {Path(s['meta_path']).name})")
 
 
-# --------------------------------------------------------------------------- #
-# Commands
-# --------------------------------------------------------------------------- #
 WRITES = {"scan", "watch", "deepscan", "restore", "remove", "backfill"}
 
 
@@ -122,7 +101,6 @@ class ReadOnlyCatalog(Exception):
 
 
 def open_for_write(**kw):
-    """The catalog for a command that writes to it: refuses a catalog opened read-only."""
     conn = open_db(**kw)
     if conn_readonly(conn):
         raise ReadOnlyCatalog(f"{common.DB_PATH} is read-only (locked file, or read-only folder or volume)")
@@ -181,7 +159,7 @@ def _watch(conn, args):
                 ejected = args.eject
             except (ScanError, DriveError) as e:
                 print(f"SCAN FAILED: {e}")
-                ejected = args.eject     # scan() unloads in its finally block when --eject
+                ejected = args.eject  # scan() unloads in its finally block
             if ejected:
                 print("Tape ejected. Remove it from the drive.")
             else:
@@ -247,7 +225,7 @@ def cmd_show(args):
         return 1
     t = rows[0]
     primary, pname = mirror_info(conn, t["tape_serial"])
-    s = primary or t["tape_serial"]          # a mirror's files are its primary's
+    s = primary or t["tape_serial"]
     n_files, n_dirs, total = conn.execute(
         "SELECT SUM(is_dir = 0), SUM(is_dir = 1), COALESCE(SUM(size_bytes), 0) FROM files WHERE tape_serial = ?",
         (s,)).fetchone()
@@ -314,7 +292,7 @@ def cmd_restore(args):
               file=sys.stderr)
         return 1
     serial = rows[0]["tape_serial"]
-    src = rows[0]["mirror_of"] or serial       # a mirror's files are its primary's; either cartridge restores
+    src = rows[0]["mirror_of"] or serial
     items = [{"type": "tape"}] if args.all else []
     for p in args.path or []:
         p = norm_tape_path(p)
@@ -378,7 +356,7 @@ def cmd_remove(args):
             print("Not removed.")
             return 1
     try:
-        with drive_lock(grace_s=2.0):        # not while a scan or restore is writing the catalog
+        with drive_lock(grace_s=2.0):  # excludes a concurrent scan/restore writing the catalog
             res = delete_tape(conn, serial)
     except (ScanError, DriveBusy) as e:
         print(f"REMOVE FAILED: {e}", file=sys.stderr)
@@ -390,7 +368,7 @@ def cmd_remove(args):
 
 
 def cmd_backfill(args):
-    conn = open_for_write(backfill=False)  # run it here, with output, instead of silently in open_db
+    conn = open_for_write(backfill=False)
     n = backfill_bru(conn, log=print)
     print(f"Backfilled {n} BRU tape(s).")
     return 0
@@ -452,7 +430,7 @@ def main(argv=None):
             if not (explicit and args.cmd in WRITES):
                 print(f"No catalog at {db}.", file=sys.stderr)
                 return 2
-            open_db(create=True, backfill=False).close()     # asked for by name: start a new catalog there
+            open_db(create=True, backfill=False).close()
             print(f"Created a new catalog: {db}", file=sys.stderr)
         return args.func(args)
     except (CatalogError, ReadOnlyCatalog) as e:

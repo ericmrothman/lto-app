@@ -1,4 +1,4 @@
-"""The drive: one bin/lto_read process per SCSI operation, the cross-process drive lock, MAM helpers."""
+"""bin/lto_read wrapper, cross-process drive lock, MAM helpers."""
 import contextlib
 import fcntl
 import json
@@ -11,22 +11,18 @@ import time
 from . import common
 
 
-# --------------------------------------------------------------------------- #
-# Drive lock: one process at a time talks to the drive (CLI scan/watch, web server)
-# --------------------------------------------------------------------------- #
 class DriveBusy(Exception):
     def __init__(self, msg, local=False):
         super().__init__(msg)
-        self.local = local          # held by another thread of this same process
+        self.local = local
 
 
-_drive_rlock = threading.RLock()   # serializes threads in this process; the flock serializes processes
-_drive_depth = 0                    # nesting depth of the owning thread (guarded by _drive_rlock)
-_drive_file = None                  # the one open lock-file fd while depth > 0
+_drive_rlock = threading.RLock()   # Serializes threads in-process. The flock serializes processes.
+_drive_depth = 0                    # guarded by _drive_rlock
+_drive_file = None
 
 
 def _acquire_flock(fd, blocking, deadline):
-    """Exclusive flock on fd. Non-blocking: retry every 50 ms until deadline, then BlockingIOError."""
     flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
     while True:
         try:
@@ -39,7 +35,6 @@ def _acquire_flock(fd, blocking, deadline):
 
 
 def _open_drive_lock(blocking, deadline):
-    """Open and flock DRIVE_LOCK_PATH, write our PID into it (a hint for people), return the open file."""
     common.DRIVE_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
     f = open(common.DRIVE_LOCK_PATH, "a+")
     try:
@@ -60,11 +55,9 @@ def _open_drive_lock(blocking, deadline):
 
 @contextlib.contextmanager
 def drive_lock(blocking=False, grace_s=1.5):
-    """Advisory flock on DRIVE_LOCK_PATH (one per Mac, not per catalog), re-entrant within a thread.
-    Non-blocking callers wait up to grace_s for the thread lock and the flock together, so the web app's
-    brief background probe never fails a CLI command, then raise DriveBusy. grace_s=0 gives up at once."""
+    """Machine-wide flock on DRIVE_LOCK_PATH, re-entrant per thread. grace_s bounds the wait on both locks."""
     global _drive_depth, _drive_file
-    deadline = time.monotonic() + (0 if blocking else max(0.0, grace_s))   # one budget for both locks
+    deadline = time.monotonic() + (0 if blocking else max(0.0, grace_s))
     if blocking:
         got = _drive_rlock.acquire()
     elif grace_s > 0:
@@ -78,7 +71,7 @@ def drive_lock(blocking=False, grace_s=1.5):
             _drive_file = _open_drive_lock(blocking, deadline)
         _drive_depth += 1
     except BaseException:
-        _drive_rlock.release()      # flock failed: depth untouched
+        _drive_rlock.release()
         raise
     try:
         yield
@@ -90,9 +83,6 @@ def drive_lock(blocking=False, grace_s=1.5):
         _drive_rlock.release()
 
 
-# --------------------------------------------------------------------------- #
-# Drive access via bin/lto_read
-# --------------------------------------------------------------------------- #
 class DriveError(Exception):
     pass
 
@@ -111,8 +101,6 @@ def sense_str(d):
 
 
 def lto(*args, check=False, on_start=None):
-    """Run one lto_read operation; return its JSON. Ctrl-C lets the child release the drive.
-    on_start(proc) / on_start(None) brackets the child's lifetime so a caller can cancel it."""
     if not common.LTO_READ.exists():
         raise DriveError(f"{common.LTO_READ} not built (run make)")
     cmd = [str(common.LTO_READ)] + [str(a) for a in args]
@@ -122,8 +110,7 @@ def lto(*args, check=False, on_start=None):
     try:
         out, _ = proc.communicate()
     except KeyboardInterrupt:
-        # The child got the same SIGINT: it finishes its in-flight command and
-        # releases the drive. A second Ctrl-C forces it to release immediately.
+        # child got the same SIGINT and releases the drive after its in-flight command
         print("\n[waiting for lto_read to release the drive — Ctrl-C again to force]", file=sys.stderr)
         try:
             proc.wait()
@@ -150,14 +137,13 @@ SIGINT_MSG = "[stopping: waiting for lto_read to finish its current read — Ctr
 
 
 def _drain(proc):
-    """Read the child's stdout to its end, discarding it, so a child with a full pipe can still exit."""
+    """Discard remaining stdout so a child blocked on a full pipe can exit."""
     with contextlib.suppress(OSError, ValueError):
         for _ in proc.stdout:
             pass
 
 
 def _ndjson_dict(line):
-    """One NDJSON line as a dict, or None for anything else (a stray print, a torn line)."""
     try:
         msg = json.loads(line)
     except json.JSONDecodeError:
@@ -166,15 +152,7 @@ def _ndjson_dict(line):
 
 
 def run_stream(exe, *args, on_event=None, on_start=None, sigint_msg=None):
-    """Run a streaming tool (lto_read extract / bru-scan), passing each NDJSON object to on_event.
-    Returns the summary: the last object typed "done" or untyped (an open or usage error), never a file
-    event that happens to carry "ok"; plus "_rc" and "_interrupted". on_start(proc) / on_start(None)
-    brackets the child so a caller can signal it.
-
-    Ctrl-C reaches the child too. The 1st press prints sigint_msg and keeps dispatching, so a file the
-    reader finishes is still kept; the 2nd stops dispatching and only drains for the summary; the 3rd
-    kills the child. If on_event raises, the child is terminated and reaped before the exception
-    propagates, so the drive is free by the time the caller's cleanup rewinds it."""
+    """Returns the last "done" or untyped NDJSON object. Ctrl-C #1 keeps dispatching, #2 only drains, #3 kills."""
     proc = subprocess.Popen([str(exe)] + [str(a) for a in args], stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, text=True, errors="replace")
     if on_start:
@@ -182,7 +160,7 @@ def run_stream(exe, *args, on_event=None, on_start=None, sigint_msg=None):
     summary, presses = None, 0
     try:
         while True:
-            # on_event stays inside this try: a Ctrl-C during it counts as a press, not a failure.
+            # Ctrl-C during on_event counts as a press
             try:
                 line = proc.stdout.readline()
                 if not line:
@@ -218,7 +196,6 @@ def run_stream(exe, *args, on_event=None, on_start=None, sigint_msg=None):
 
 
 def _reap(proc):
-    """proc.wait() through any Ctrl-C; the child is killed if Ctrl-C comes while waiting."""
     while True:
         try:
             return proc.wait()
@@ -228,16 +205,12 @@ def _reap(proc):
 
 
 def was_stopped(s):
-    """A run_stream summary from lto_read: stopped (SIGTERM or Ctrl-C), forced to release, or killed."""
     rc = s.get("_rc")
     return bool(s.get("stopped") or s.get("_interrupted") or s.get("error") == "interrupted"
                 or (rc is not None and rc < 0))
 
 
 def finish_tape(eject, log=None, record=None, ensure_p0=False):
-    """Unload the tape (eject) or rewind it, logging any failure to log. record, if given, keeps the raw
-    results (final_unload / final_rewind / final_locate). ensure_p0 also locates to partition 0 when the
-    rewind left partition 1 current. Returns the unload or rewind result."""
     say = log or (lambda m: None)
     if eject:
         say("Ejecting the tape.")
@@ -259,9 +232,6 @@ def finish_tape(eject, log=None, record=None, ensure_p0=False):
     return rw
 
 
-# --------------------------------------------------------------------------- #
-# MAM helpers
-# --------------------------------------------------------------------------- #
 def mam_attrs(mam):
     return {a["id_num"]: a for a in (mam or {}).get("attributes", [])} if mam and mam.get("ok") else {}
 
